@@ -1,9 +1,9 @@
 #include "dict_data.h"
 #include "font_cjk.h"
+#include "lz4lite.h"
 #include <fxcg/file.h>
 #include <string.h>
 
-/* Big-endian unaligned-safe decoders (SuperH SH4a is big-endian, strict alignment) */
 static uint16_t read_be16(const uint8_t *p) {
     return (uint16_t)(((uint16_t)p[0] << 8) | p[1]);
 }
@@ -16,11 +16,10 @@ static uint32_t read_be32(const uint8_t *p) {
 }
 
 static int tolower_ascii(int c) {
-    if (c >= 'A' && c <= 'Z') return c + 32;
-    return c;
+    return (c >= 'A' && c <= 'Z') ? (c + 32) : c;
 }
 
-static int cmp_word_ci(const char *a, const char *b) {
+static int cmp_str_ci(const char *a, const char *b) {
     while (*a && *b) {
         int ca = tolower_ascii((unsigned char)*a++);
         int cb = tolower_ascii((unsigned char)*b++);
@@ -39,60 +38,164 @@ static void copy_str_bounded(char *dst, int dst_sz, const char *src) {
     dst[i] = '\0';
 }
 
-/* External DICT.DAT state */
+/* External DICT.DAT v2 metadata */
 static int      g_ext_handle = -1;
+static uint32_t g_ext_file_size = 0;
 static int      g_ext_avail = 0;
 static int      g_use_ext = 0;
+
 static uint32_t g_ext_word_count = 0;
+static uint32_t g_ext_blk_size = DICT_BLOCK_SIZE;
+static uint32_t g_ext_blk_count = 0;
+static uint32_t g_ext_dict_tbl_off = 0;
+static uint32_t g_ext_dict_keys_off = 0;
+
 static uint32_t g_ext_glyph_count = 0;
-static uint32_t g_ext_index_off = 0;
-static uint32_t g_ext_data_off = 0;
+static uint32_t g_ext_glyph_blk_size = GLYPH_BLOCK_SIZE;
+static uint32_t g_ext_glyph_blk_count = 0;
 static uint32_t g_ext_glyph_cp_off = 0;
-static uint32_t g_ext_glyph_bmp_off = 0;
-static uint32_t g_ext_file_size = 0;
+static uint32_t g_ext_glyph_tbl_off = 0;
 
-/* Small direct-mapped glyph cache (32 slots * 28 bytes = 896 bytes RAM) */
-#define GLYPH_CACHE_SLOTS 32
-typedef struct {
-    uint16_t cp;
-    uint8_t  valid;
-    uint8_t  pad;
-    uint8_t  bmp[24];
-} GlyphCacheSlot;
+static uint32_t g_ext_py_count = 0;
+static uint32_t g_ext_py_blk_count = 0;
+static uint32_t g_ext_py_keys_off = 0;
+static uint32_t g_ext_py_tbl_off = 0;
 
-static GlyphCacheSlot g_glyph_cache[GLYPH_CACHE_SLOTS];
-static uint8_t        g_ext_buf[768];
+/* Static RAM caches (~12 KB total, well inside 64 KB prizm.x RAM) */
+static uint8_t  g_dict_raw[4096];
+static uint8_t  g_dict_dec[5120];
+static int      g_dict_blk_loaded = -1;
+static int      g_dict_blk_src = -1; /* 0=core, 1=ext */
+static int      g_dict_blk_len = 0;
+
+static uint8_t  g_py_raw[1536];
+static uint8_t  g_py_dec[1536];
+static int      g_py_blk_loaded = -1;
+static int      g_py_blk_src = -1;
+static int      g_py_blk_len = 0;
+
+static uint8_t  g_gblk_raw[2048];
+static uint8_t  g_gblk_dec[GLYPH_BLOCK_SIZE * FONT_CJK_BYTES];
+static int      g_ext_gblk_loaded = -1;
 
 static int ext_read_at(uint32_t off, void *buf, int len) {
-    if (g_ext_handle < 0 || off + (uint32_t)len > g_ext_file_size) return 0;
+    if (g_ext_handle < 0 || len <= 0 || off + (uint32_t)len > g_ext_file_size) return 0;
     return Bfile_ReadFile_OS(g_ext_handle, buf, len, (int)off) >= 0;
 }
 
-static int ext_glyph_cb(uint16_t cp, uint8_t out_bmp[24]) {
-    if (!g_use_ext || g_ext_handle < 0 || g_ext_glyph_count == 0) return 0;
+static int ext_read_desc(uint32_t tbl_off, uint32_t blk, BlockDesc *out) {
+    uint8_t b[8];
+    if (!ext_read_at(tbl_off + blk * 8u, b, 8)) return 0;
+    out->off = read_be32(b);
+    out->comp_len = read_be16(b + 4);
+    out->raw_len = read_be16(b + 6);
+    return 1;
+}
 
-    uint32_t slot = cp & (GLYPH_CACHE_SLOTS - 1);
-    if (g_glyph_cache[slot].valid && g_glyph_cache[slot].cp == cp) {
-        memcpy(out_bmp, g_glyph_cache[slot].bmp, 24);
+static int load_block_common(int is_ext, uint32_t tbl_off, const BlockDesc *core_tbl,
+                             const uint8_t *core_blob, uint32_t blk,
+                             uint8_t *raw_buf, int raw_cap,
+                             uint8_t *dec_buf, int dec_cap, int *out_len) {
+    BlockDesc bd;
+    if (is_ext) {
+        if (!ext_read_desc(tbl_off, blk, &bd)) return 0;
+        if ((int)bd.raw_len > dec_cap) return 0;
+        if (bd.comp_len == 0) {
+            if (!ext_read_at(bd.off, dec_buf, (int)bd.raw_len)) return 0;
+            *out_len = (int)bd.raw_len;
+            return 1;
+        }
+        if ((int)bd.comp_len > raw_cap) return 0;
+        if (!ext_read_at(bd.off, raw_buf, (int)bd.comp_len)) return 0;
+        int n = lz4lite_decompress(raw_buf, (int)bd.comp_len, dec_buf, dec_cap);
+        if (n < 0) return 0;
+        *out_len = n;
+        return 1;
+    } else {
+        bd = core_tbl[blk];
+        if ((int)bd.raw_len > dec_cap) return 0;
+        const uint8_t *src = core_blob + bd.off;
+        if (bd.comp_len == 0) {
+            memcpy(dec_buf, src, bd.raw_len);
+            *out_len = (int)bd.raw_len;
+            return 1;
+        }
+        int n = lz4lite_decompress(src, (int)bd.comp_len, dec_buf, dec_cap);
+        if (n < 0) return 0;
+        *out_len = n;
         return 1;
     }
+}
 
+static int ensure_dict_block(uint32_t blk) {
+    int src_id = g_use_ext ? 1 : 0;
+    if (g_dict_blk_loaded == (int)blk && g_dict_blk_src == src_id) return 1;
+    int len = 0;
+    int ok = load_block_common(g_use_ext, g_ext_dict_tbl_off, g_core_blocks, g_core_blob,
+                               blk, g_dict_raw, (int)sizeof(g_dict_raw),
+                               g_dict_dec, (int)sizeof(g_dict_dec), &len);
+    if (!ok) return 0;
+    g_dict_blk_loaded = (int)blk;
+    g_dict_blk_src = src_id;
+    g_dict_blk_len = len;
+    return 1;
+}
+
+static int ensure_py_block(uint32_t blk) {
+    int src_id = g_use_ext ? 1 : 0;
+    if (g_py_blk_loaded == (int)blk && g_py_blk_src == src_id) return 1;
+    int len = 0;
+    int ok = load_block_common(g_use_ext, g_ext_py_tbl_off, g_core_py_blocks, g_core_py_blob,
+                               blk, g_py_raw, (int)sizeof(g_py_raw),
+                               g_py_dec, (int)sizeof(g_py_dec), &len);
+    if (!ok) return 0;
+    g_py_blk_loaded = (int)blk;
+    g_py_blk_src = src_id;
+    g_py_blk_len = len;
+    return 1;
+}
+
+static const uint8_t *get_entry_in_loaded_dict_block(int idx_in_blk) {
+    const uint8_t *p = g_dict_dec;
+    const uint8_t *end = g_dict_dec + g_dict_blk_len;
+    for (int i = 0; i < idx_in_blk; i++) {
+        for (int f = 0; f < 5; f++) {
+            while (p < end && *p) p++;
+            if (p >= end) return 0;
+            p++;
+        }
+    }
+    return (p < end) ? p : 0;
+}
+
+static int ext_glyph_cb(uint16_t cp, uint8_t out_bmp[FONT_CJK_BYTES]) {
+    if (!g_use_ext || g_ext_handle < 0 || g_ext_glyph_count == 0) return 0;
     int lo = 0;
     int hi = (int)g_ext_glyph_count - 1;
     uint8_t tmp[2];
     while (lo <= hi) {
         int mid = (lo + hi) >> 1;
-        if (!ext_read_at(g_ext_glyph_cp_off + (uint32_t)mid * 2u, tmp, 2)) {
-            return 0;
-        }
+        if (!ext_read_at(g_ext_glyph_cp_off + (uint32_t)mid * 2u, tmp, 2)) return 0;
         uint16_t v = read_be16(tmp);
         if (v == cp) {
-            if (!ext_read_at(g_ext_glyph_bmp_off + (uint32_t)mid * 24u, out_bmp, 24)) {
-                return 0;
+            uint32_t blk = (uint32_t)mid / g_ext_glyph_blk_size;
+            uint32_t off_in_blk = (uint32_t)mid % g_ext_glyph_blk_size;
+            if ((int)blk != g_ext_gblk_loaded) {
+                BlockDesc bd;
+                if (!ext_read_desc(g_ext_glyph_tbl_off, blk, &bd)) return 0;
+                if ((int)bd.raw_len > (int)sizeof(g_gblk_dec)) return 0;
+                if (bd.comp_len == 0) {
+                    if (!ext_read_at(bd.off, g_gblk_dec, (int)bd.raw_len)) return 0;
+                } else {
+                    if ((int)bd.comp_len > (int)sizeof(g_gblk_raw)) return 0;
+                    if (!ext_read_at(bd.off, g_gblk_raw, (int)bd.comp_len)) return 0;
+                    if (lz4lite_decompress(g_gblk_raw, (int)bd.comp_len, g_gblk_dec, (int)sizeof(g_gblk_dec)) < 0) {
+                        return 0;
+                    }
+                }
+                g_ext_gblk_loaded = (int)blk;
             }
-            g_glyph_cache[slot].cp = cp;
-            g_glyph_cache[slot].valid = 1;
-            memcpy(g_glyph_cache[slot].bmp, out_bmp, 24);
+            memcpy(out_bmp, g_gblk_dec + off_in_blk * FONT_CJK_BYTES, FONT_CJK_BYTES);
             return 1;
         }
         if (v < cp) lo = mid + 1;
@@ -101,8 +204,11 @@ static int ext_glyph_cb(uint16_t cp, uint8_t out_bmp[24]) {
     return 0;
 }
 
-static void clear_glyph_cache(void) {
-    memset(g_glyph_cache, 0, sizeof(g_glyph_cache));
+static void invalidate_all_caches(void) {
+    g_dict_blk_loaded = -1;
+    g_py_blk_loaded = -1;
+    g_ext_gblk_loaded = -1;
+    font_clear_cache();
 }
 
 static int ext_open(void) {
@@ -110,48 +216,45 @@ static int ext_open(void) {
     Bfile_StrToName_ncpy(path16, "\\\\fls0\\DICT.DAT", 63);
     int h = Bfile_OpenFile_OS(path16, READ, 0);
     if (h < 0) return 0;
-
     int fsz = Bfile_GetFileSize_OS(h);
-    if (fsz < 32) {
+    if (fsz < 64) {
         Bfile_CloseFile_OS(h);
         return 0;
     }
-
-    uint8_t hdr[32];
-    if (Bfile_ReadFile_OS(h, hdr, 32, 0) != 32) {
+    uint8_t hdr[64];
+    if (Bfile_ReadFile_OS(h, hdr, 64, 0) != 64) {
         Bfile_CloseFile_OS(h);
         return 0;
     }
     if (hdr[0] != EXT_DICT_MAGIC_0 || hdr[1] != EXT_DICT_MAGIC_1 ||
-        hdr[2] != EXT_DICT_MAGIC_2 || hdr[3] != EXT_DICT_MAGIC_3) {
+        hdr[2] != EXT_DICT_MAGIC_2 || hdr[3] != EXT_DICT_MAGIC_3 ||
+        read_be32(hdr + 4) != EXT_DICT_VERSION) {
         Bfile_CloseFile_OS(h);
         return 0;
     }
-
-    uint32_t ver = read_be32(hdr + 4);
-    uint32_t wc  = read_be32(hdr + 8);
-    uint32_t gc  = read_be32(hdr + 12);
-    uint32_t idx_off = read_be32(hdr + 16);
-    uint32_t dat_off = read_be32(hdr + 20);
-    uint32_t gcp_off = read_be32(hdr + 24);
-    uint32_t gbm_off = read_be32(hdr + 28);
-
-    if (ver != EXT_DICT_VERSION || wc == 0 ||
-        idx_off >= (uint32_t)fsz || dat_off >= (uint32_t)fsz) {
-        Bfile_CloseFile_OS(h);
-        return 0;
-    }
-
     g_ext_handle = h;
     g_ext_file_size = (uint32_t)fsz;
-    g_ext_word_count = wc;
-    g_ext_glyph_count = gc;
-    g_ext_index_off = idx_off;
-    g_ext_data_off = dat_off;
-    g_ext_glyph_cp_off = gcp_off;
-    g_ext_glyph_bmp_off = gbm_off;
+    g_ext_word_count = read_be32(hdr + 8);
+    g_ext_blk_size = read_be32(hdr + 12);
+    g_ext_blk_count = read_be32(hdr + 16);
+    g_ext_dict_tbl_off = read_be32(hdr + 20);
+    g_ext_dict_keys_off = read_be32(hdr + 24);
+    g_ext_glyph_count = read_be32(hdr + 28);
+    g_ext_glyph_blk_size = read_be32(hdr + 32);
+    g_ext_glyph_blk_count = read_be32(hdr + 36);
+    g_ext_glyph_cp_off = read_be32(hdr + 40);
+    g_ext_glyph_tbl_off = read_be32(hdr + 44);
+    g_ext_py_count = read_be32(hdr + 48);
+    g_ext_py_blk_count = read_be32(hdr + 52);
+    g_ext_py_keys_off = read_be32(hdr + 56);
+    g_ext_py_tbl_off = read_be32(hdr + 60);
+
+    if (g_ext_word_count == 0 || g_ext_blk_size == 0 || g_ext_blk_count == 0) {
+        Bfile_CloseFile_OS(h);
+        g_ext_handle = -1;
+        return 0;
+    }
     g_ext_avail = 1;
-    clear_glyph_cache();
     return 1;
 }
 
@@ -159,11 +262,9 @@ int dict_init(void) {
     g_use_ext = 0;
     g_ext_avail = 0;
     g_ext_handle = -1;
+    invalidate_all_caches();
     font_set_ext_glyph_cb(ext_glyph_cb);
-
-    if (ext_open()) {
-        g_use_ext = 1;
-    }
+    if (ext_open()) g_use_ext = 1;
     return 1;
 }
 
@@ -175,70 +276,52 @@ void dict_close(void) {
     g_use_ext = 0;
 }
 
-int dict_using_ext(void) {
-    return g_use_ext;
-}
-
-int dict_ext_available(void) {
-    return g_ext_avail;
-}
+int dict_using_ext(void) { return g_use_ext; }
+int dict_ext_available(void) { return g_ext_avail; }
 
 int dict_toggle_source(void) {
     if (!g_ext_avail) return 0;
     g_use_ext = !g_use_ext;
-    clear_glyph_cache();
+    invalidate_all_caches();
     return 1;
 }
 
 uint32_t dict_count(void) {
-    return g_use_ext ? g_ext_word_count : g_builtin_word_count;
+    return g_use_ext ? g_ext_word_count : g_core_word_count;
 }
 
-static const uint8_t *ext_read_record(uint32_t idx, int max_len) {
-    uint8_t off_bytes[4];
-    if (!ext_read_at(g_ext_index_off + idx * 4u, off_bytes, 4)) return 0;
-    uint32_t rel = read_be32(off_bytes);
-    uint32_t abs_off = g_ext_data_off + rel;
-    if (abs_off >= g_ext_file_size) return 0;
-    int avail = (int)(g_ext_file_size - abs_off);
-    if (max_len > (int)sizeof(g_ext_buf) - 1) max_len = (int)sizeof(g_ext_buf) - 1;
-    if (avail > max_len) avail = max_len;
-    if (Bfile_ReadFile_OS(g_ext_handle, g_ext_buf, avail, (int)abs_off) < 0) return 0;
-    g_ext_buf[avail] = '\0';
-    return g_ext_buf;
+static uint32_t active_blk_size(void) {
+    return g_use_ext ? g_ext_blk_size : DICT_BLOCK_SIZE;
 }
 
-static const uint8_t *get_record_ptr(uint32_t idx, int max_len) {
-    if (idx >= dict_count()) return 0;
-    if (g_use_ext) {
-        return ext_read_record(idx, max_len);
-    }
-    return g_builtin_blob + g_builtin_offsets[idx];
+static uint32_t active_blk_count(void) {
+    return g_use_ext ? g_ext_blk_count : g_core_block_count;
 }
 
 int dict_get_word(uint32_t idx, char *out, int out_sz) {
-    const uint8_t *rec = get_record_ptr(idx, DICT_MAX_WORD + 2);
-    if (!rec) {
-        if (out_sz > 0) out[0] = '\0';
-        return 0;
-    }
+    if (out_sz > 0) out[0] = '\0';
+    if (idx >= dict_count()) return 0;
+    uint32_t bs = active_blk_size();
+    if (!ensure_dict_block(idx / bs)) return 0;
+    const uint8_t *rec = get_entry_in_loaded_dict_block((int)(idx % bs));
+    if (!rec) return 0;
     copy_str_bounded(out, out_sz, (const char *)rec);
     return 1;
 }
 
 int dict_get_preview(uint32_t idx, char *word_out, int w_sz, char *zh_out, int z_sz) {
-    const uint8_t *rec = get_record_ptr(idx, DICT_MAX_WORD + DICT_MAX_PHON + 96);
-    if (!rec) {
-        if (w_sz > 0) word_out[0] = '\0';
-        if (z_sz > 0) zh_out[0] = '\0';
-        return 0;
-    }
+    if (w_sz > 0) word_out[0] = '\0';
+    if (z_sz > 0) zh_out[0] = '\0';
+    if (idx >= dict_count()) return 0;
+    uint32_t bs = active_blk_size();
+    if (!ensure_dict_block(idx / bs)) return 0;
+    const uint8_t *rec = get_entry_in_loaded_dict_block((int)(idx % bs));
+    if (!rec) return 0;
     const char *p = (const char *)rec;
     copy_str_bounded(word_out, w_sz, p);
     p += strlen(p) + 1; /* skip word */
     p += strlen(p) + 1; /* skip phon */
     copy_str_bounded(zh_out, z_sz, p);
-    /* Flatten newlines to spaces for single-line preview */
     for (int i = 0; zh_out[i]; i++) {
         if (zh_out[i] == '\n' || zh_out[i] == '\r') zh_out[i] = ' ';
     }
@@ -247,50 +330,63 @@ int dict_get_preview(uint32_t idx, char *word_out, int w_sz, char *zh_out, int z
 
 int dict_get_entry(uint32_t idx, DictEntry *out) {
     memset(out, 0, sizeof(*out));
-    const uint8_t *rec = get_record_ptr(idx, (int)sizeof(g_ext_buf) - 1);
+    if (idx >= dict_count()) return 0;
+    uint32_t bs = active_blk_size();
+    if (!ensure_dict_block(idx / bs)) return 0;
+    const uint8_t *rec = get_entry_in_loaded_dict_block((int)(idx % bs));
     if (!rec) return 0;
-
     const char *p = (const char *)rec;
-    const char *end = g_use_ext ? (const char *)(g_ext_buf + sizeof(g_ext_buf) - 1) : 0;
-
-    copy_str_bounded(out->word, DICT_MAX_WORD, p);
-    p += strlen(p) + 1;
-    if (end && p >= end) return 1;
-
-    copy_str_bounded(out->phon, DICT_MAX_PHON, p);
-    p += strlen(p) + 1;
-    if (end && p >= end) return 1;
-
-    copy_str_bounded(out->zh, DICT_MAX_ZH, p);
-    p += strlen(p) + 1;
-    if (end && p >= end) return 1;
-
-    copy_str_bounded(out->en, DICT_MAX_EN, p);
-    p += strlen(p) + 1;
-    if (end && p >= end) return 1;
-
-    copy_str_bounded(out->tag, DICT_MAX_TAG, p);
+    copy_str_bounded(out->word, DICT_MAX_WORD, p); p += strlen(p) + 1;
+    copy_str_bounded(out->phon, DICT_MAX_PHON, p); p += strlen(p) + 1;
+    copy_str_bounded(out->zh,   DICT_MAX_ZH,   p); p += strlen(p) + 1;
+    copy_str_bounded(out->en,   DICT_MAX_EN,   p); p += strlen(p) + 1;
+    copy_str_bounded(out->tag,  DICT_MAX_TAG,  p);
     return 1;
+}
+
+static int read_block_key(int is_py, uint32_t blk, char out[KEY_PREFIX_LEN]) {
+    if (g_use_ext) {
+        uint32_t base = is_py ? g_ext_py_keys_off : g_ext_dict_keys_off;
+        if (!ext_read_at(base + blk * KEY_PREFIX_LEN, out, KEY_PREFIX_LEN)) return 0;
+        out[KEY_PREFIX_LEN - 1] = '\0';
+        return 1;
+    } else {
+        const char (*tbl)[KEY_PREFIX_LEN] = is_py ? g_core_py_keys : g_core_block_keys;
+        memcpy(out, tbl[blk], KEY_PREFIX_LEN);
+        out[KEY_PREFIX_LEN - 1] = '\0';
+        return 1;
+    }
 }
 
 uint32_t dict_lower_bound(const char *prefix) {
     uint32_t n = dict_count();
-    if (n == 0 || !prefix || !prefix[0]) return 0;
+    uint32_t bc = active_blk_count();
+    uint32_t bs = active_blk_size();
+    if (n == 0 || bc == 0 || !prefix || !prefix[0]) return 0;
 
-    uint32_t lo = 0;
-    uint32_t hi = n;
-    char wbuf[DICT_MAX_WORD];
-
+    /* 1. Find candidate block via flat key table (zero decompression!) */
+    uint32_t lo = 0, hi = bc;
+    char kbuf[KEY_PREFIX_LEN];
     while (lo < hi) {
         uint32_t mid = lo + ((hi - lo) >> 1);
-        dict_get_word(mid, wbuf, sizeof(wbuf));
-        if (cmp_word_ci(wbuf, prefix) < 0) {
-            lo = mid + 1;
-        } else {
-            hi = mid;
+        read_block_key(0, mid, kbuf);
+        if (cmp_str_ci(kbuf, prefix) < 0) lo = mid + 1;
+        else hi = mid;
+    }
+    uint32_t blk = (lo > 0) ? (lo - 1) : 0;
+
+    /* 2. Scan inside candidate block (and next block if prefix crosses boundary) */
+    char wbuf[DICT_MAX_WORD];
+    for (int step = 0; step < 2 && blk < bc; step++, blk++) {
+        uint32_t start = blk * bs;
+        uint32_t end = start + bs;
+        if (end > n) end = n;
+        for (uint32_t i = start; i < end; i++) {
+            dict_get_word(i, wbuf, sizeof(wbuf));
+            if (cmp_str_ci(wbuf, prefix) >= 0) return i;
         }
     }
-    return lo;
+    return n > 0 ? n - 1 : 0;
 }
 
 int dict_find_exact(const char *word, uint32_t *out_idx) {
@@ -299,9 +395,77 @@ int dict_find_exact(const char *word, uint32_t *out_idx) {
     if (idx >= dict_count()) return 0;
     char wbuf[DICT_MAX_WORD];
     dict_get_word(idx, wbuf, sizeof(wbuf));
-    if (cmp_word_ci(wbuf, word) == 0) {
+    if (cmp_str_ci(wbuf, word) == 0) {
         if (out_idx) *out_idx = idx;
         return 1;
     }
     return 0;
+}
+
+/* ---------------------------------------------------------------------------
+ * Pinyin reverse lookup
+ * --------------------------------------------------------------------------- */
+uint32_t dict_py_count(void) {
+    return g_use_ext ? g_ext_py_count : g_core_py_count;
+}
+
+static uint32_t active_py_blk_count(void) {
+    return g_use_ext ? g_ext_py_blk_count : g_core_py_block_count;
+}
+
+int dict_py_get(uint32_t py_idx, PinyinHit *out) {
+    memset(out, 0, sizeof(*out));
+    if (py_idx >= dict_py_count()) return 0;
+    uint32_t blk = py_idx / PY_BLOCK_SIZE;
+    int idx_in_blk = (int)(py_idx % PY_BLOCK_SIZE);
+    if (!ensure_py_block(blk)) return 0;
+
+    const uint8_t *p = g_py_dec;
+    const uint8_t *end = g_py_dec + g_py_blk_len;
+    for (int i = 0; i < idx_in_blk; i++) {
+        if (p + 4 >= end) return 0;
+        p += 4;
+        while (p < end && *p) p++;
+        if (p >= end) return 0;
+        p++;
+        while (p < end && *p) p++;
+        if (p >= end) return 0;
+        p++;
+    }
+    if (p + 4 >= end) return 0;
+    out->word_idx = read_be32(p);
+    p += 4;
+    copy_str_bounded(out->pinyin, (int)sizeof(out->pinyin), (const char *)p);
+    p += strlen((const char *)p) + 1;
+    if (p >= end) return 0;
+    copy_str_bounded(out->zh_term, (int)sizeof(out->zh_term), (const char *)p);
+    return 1;
+}
+
+uint32_t dict_py_lower_bound(const char *prefix) {
+    uint32_t n = dict_py_count();
+    uint32_t bc = active_py_blk_count();
+    if (n == 0 || bc == 0 || !prefix || !prefix[0]) return 0;
+
+    uint32_t lo = 0, hi = bc;
+    char kbuf[KEY_PREFIX_LEN];
+    while (lo < hi) {
+        uint32_t mid = lo + ((hi - lo) >> 1);
+        read_block_key(1, mid, kbuf);
+        if (cmp_str_ci(kbuf, prefix) < 0) lo = mid + 1;
+        else hi = mid;
+    }
+    uint32_t blk = (lo > 0) ? (lo - 1) : 0;
+
+    PinyinHit hit;
+    for (int step = 0; step < 2 && blk < bc; step++, blk++) {
+        uint32_t start = blk * PY_BLOCK_SIZE;
+        uint32_t end = start + PY_BLOCK_SIZE;
+        if (end > n) end = n;
+        for (uint32_t i = start; i < end; i++) {
+            if (!dict_py_get(i, &hit)) return n - 1;
+            if (cmp_str_ci(hit.pinyin, prefix) >= 0) return i;
+        }
+    }
+    return n > 0 ? n - 1 : 0;
 }

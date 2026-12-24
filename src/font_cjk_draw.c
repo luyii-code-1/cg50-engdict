@@ -1,8 +1,27 @@
 #include "font_cjk.h"
+#include "dict_data.h"
+#include "lz4lite.h"
 #include <fxcg/display.h>
+#include <string.h>
+
+extern const BlockDesc g_font_extra_blocks[];
 
 static uint16_t *g_vram = 0;
 static ExtGlyphFn g_ext_glyph_cb = 0;
+
+/* Built-in compressed glyph block cache + small hot-glyph cache */
+static int      g_core_gblk_loaded = -1;
+static uint8_t  g_core_gblk_dec[GLYPH_BLOCK_SIZE * FONT_CJK_BYTES];
+
+#define HOT_CACHE_SLOTS 16
+typedef struct {
+    uint16_t cp;
+    uint8_t  valid;
+    uint8_t  pad;
+    uint8_t  bmp[FONT_CJK_BYTES];
+} HotGlyphSlot;
+
+static HotGlyphSlot g_hot_cache[HOT_CACHE_SLOTS];
 
 void fb_set_vram(uint16_t *vram) {
     g_vram = vram;
@@ -12,9 +31,50 @@ void font_set_ext_glyph_cb(ExtGlyphFn cb) {
     g_ext_glyph_cb = cb;
 }
 
+void font_clear_cache(void) {
+    memset(g_hot_cache, 0, sizeof(g_hot_cache));
+    g_core_gblk_loaded = -1;
+}
+
+/* Fast integer RGB565 4-level anti-alias blend (alpha: 0..3) */
+static inline uint16_t blend_rgb565(uint16_t bg, uint16_t fg, int alpha) {
+    if (alpha >= 3) return fg;
+    if (alpha <= 0) return bg;
+
+    int br = (bg >> 11) & 0x1F;
+    int bg_ = (bg >> 5) & 0x3F;
+    int bb = bg & 0x1F;
+
+    int fr = (fg >> 11) & 0x1F;
+    int fg_ = (fg >> 5) & 0x3F;
+    int fb = fg & 0x1F;
+
+    int rr, rg, rb;
+    if (alpha == 1) {
+        /* 1/3 fg + 2/3 bg using exact (x * 86) >> 8 */
+        rr = ((fr + br + br) * 86) >> 8;
+        rg = ((fg_ + bg_ + bg_) * 86) >> 8;
+        rb = ((fb + bb + bb) * 86) >> 8;
+    } else {
+        /* 2/3 fg + 1/3 bg */
+        rr = ((fr + fr + br) * 86) >> 8;
+        rg = ((fg_ + fg_ + bg_) * 86) >> 8;
+        rb = ((fb + fb + bb) * 86) >> 8;
+    }
+    return (uint16_t)((rr << 11) | (rg << 5) | rb);
+}
+
 static inline void put_px(int x, int y, uint16_t c) {
     if ((unsigned)x < LCD_WIDTH_PX && (unsigned)y < LCD_HEIGHT_PX) {
         g_vram[y * LCD_WIDTH_PX + x] = c;
+    }
+}
+
+static inline void blend_px(int x, int y, uint16_t fg, int alpha) {
+    if (alpha <= 0) return;
+    if ((unsigned)x < LCD_WIDTH_PX && (unsigned)y < LCD_HEIGHT_PX) {
+        uint16_t *p = &g_vram[y * LCD_WIDTH_PX + x];
+        *p = (alpha >= 3) ? fg : blend_rgb565(*p, fg, alpha);
     }
 }
 
@@ -50,23 +110,110 @@ void fb_draw_rect(int x, int y, int w, int h, uint16_t color) {
     fb_vline(x + w - 1, y, h, color);
 }
 
-void fb_rounded_rect(int x, int y, int w, int h, uint16_t fill, uint16_t border) {
-    if (w < 4 || h < 4) {
+/* Smooth anti-aliased rounded card (radius ~3px) */
+void fb_card(int x, int y, int w, int h, uint16_t fill, uint16_t border, uint16_t outer_bg) {
+    if (!g_vram || w < 8 || h < 8) {
         fb_fill_rect(x, y, w, h, fill);
         return;
     }
-    /* Interior fill with 1px chamfered corners */
     fb_fill_rect(x + 1, y + 1, w - 2, h - 2, fill);
-    fb_hline(x + 1, y, w - 2, border);
-    fb_hline(x + 1, y + h - 1, w - 2, border);
-    fb_vline(x, y + 1, h - 2, border);
-    fb_vline(x + w - 1, y + 1, h - 2, border);
+    fb_hline(x + 3, y, w - 6, border);
+    fb_hline(x + 3, y + h - 1, w - 6, border);
+    fb_vline(x, y + 3, h - 6, border);
+    fb_vline(x + w - 1, y + 3, h - 6, border);
+
+    uint16_t aa_out = blend_rgb565(outer_bg, border, 1);
+    uint16_t aa_mid = blend_rgb565(outer_bg, border, 2);
+    uint16_t aa_in  = blend_rgb565(fill, border, 1);
+
+    /* Top-left */
+    put_px(x, y, outer_bg); put_px(x + 1, y, aa_out); put_px(x + 2, y, aa_mid);
+    put_px(x, y + 1, aa_out); put_px(x + 1, y + 1, border); put_px(x + 2, y + 1, aa_in);
+    put_px(x, y + 2, aa_mid); put_px(x + 1, y + 2, aa_in);
+    /* Top-right */
+    int rx = x + w - 1;
+    put_px(rx, y, outer_bg); put_px(rx - 1, y, aa_out); put_px(rx - 2, y, aa_mid);
+    put_px(rx, y + 1, aa_out); put_px(rx - 1, y + 1, border); put_px(rx - 2, y + 1, aa_in);
+    put_px(rx, y + 2, aa_mid); put_px(rx - 1, y + 2, aa_in);
+    /* Bottom-left */
+    int by = y + h - 1;
+    put_px(x, by, outer_bg); put_px(x + 1, by, aa_out); put_px(x + 2, by, aa_mid);
+    put_px(x, by - 1, aa_out); put_px(x + 1, by - 1, border); put_px(x + 2, by - 1, aa_in);
+    put_px(x, by - 2, aa_mid); put_px(x + 1, by - 2, aa_in);
+    /* Bottom-right */
+    put_px(rx, by, outer_bg); put_px(rx - 1, by, aa_out); put_px(rx - 2, by, aa_mid);
+    put_px(rx, by - 1, aa_out); put_px(rx - 1, by - 1, border); put_px(rx - 2, by - 1, aa_in);
+    put_px(rx, by - 2, aa_mid); put_px(rx - 1, by - 2, aa_in);
+}
+
+void fb_pill(int x, int y, int w, int h, uint16_t fill, uint16_t border, uint16_t outer_bg) {
+    fb_card(x, y, w, h, fill, border, outer_bg);
+}
+
+/* Crisp smooth 11x11 star glyph */
+static const uint8_t STAR_FILL[11][3] = {
+    {0x00, 0x30, 0x00},
+    {0x00, 0xF8, 0x00},
+    {0x00, 0xF8, 0x00},
+    {0x01, 0xFC, 0x00},
+    {0x3F, 0xFF, 0xC0},
+    {0x1F, 0xFF, 0x80},
+    {0x07, 0xFE, 0x00},
+    {0x03, 0xFC, 0x00},
+    {0x07, 0x9E, 0x00},
+    {0x0E, 0x07, 0x00},
+    {0x08, 0x01, 0x00},
+};
+static const uint8_t STAR_OUT[11][3] = {
+    {0x00, 0x30, 0x00},
+    {0x00, 0x48, 0x00},
+    {0x00, 0x84, 0x00},
+    {0x01, 0x02, 0x00},
+    {0x3E, 0x01, 0xC0},
+    {0x10, 0x00, 0x80},
+    {0x04, 0x02, 0x00},
+    {0x02, 0x04, 0x00},
+    {0x05, 0x8A, 0x00},
+    {0x09, 0x69, 0x00},
+    {0x08, 0x01, 0x00},
+};
+
+void fb_draw_star(int cx, int cy, uint16_t color, int filled, uint16_t bg) {
+    if (!g_vram) return;
+    int x0 = cx - 5;
+    int y0 = cy - 5;
+    const uint8_t (*bmp)[3] = filled ? STAR_FILL : STAR_OUT;
+    for (int ry = 0; ry < 11; ry++) {
+        uint32_t row = ((uint32_t)bmp[ry][0] << 16) | ((uint32_t)bmp[ry][1] << 8) | bmp[ry][2];
+        for (int rx = 0; rx < 11; rx++) {
+            if (row & (0x800000u >> (rx + 1))) {
+                put_px(x0 + rx, y0 + ry, color);
+            }
+        }
+    }
+    (void)bg;
+}
+
+/* Crisp 11x11 magnifying glass search icon */
+void fb_draw_search_icon(int x, int y, uint16_t color) {
+    if (!g_vram) return;
+    /* Circle ring (center x+4, y+4, r=3.5) */
+    blend_px(x + 2, y, color, 2); blend_px(x + 3, y, color, 3); blend_px(x + 4, y, color, 3); blend_px(x + 5, y, color, 2);
+    blend_px(x + 1, y + 1, color, 3); blend_px(x + 6, y + 1, color, 3);
+    blend_px(x, y + 2, color, 2); blend_px(x, y + 3, color, 3); blend_px(x, y + 4, color, 3); blend_px(x, y + 5, color, 2);
+    blend_px(x + 7, y + 2, color, 2); blend_px(x + 7, y + 3, color, 3); blend_px(x + 7, y + 4, color, 3); blend_px(x + 7, y + 5, color, 2);
+    blend_px(x + 1, y + 6, color, 3); blend_px(x + 6, y + 6, color, 3);
+    blend_px(x + 2, y + 7, color, 2); blend_px(x + 3, y + 7, color, 3); blend_px(x + 4, y + 7, color, 3); blend_px(x + 5, y + 7, color, 2);
+    /* Handle */
+    put_px(x + 7, y + 7, color); put_px(x + 8, y + 7, color);
+    put_px(x + 7, y + 8, color); put_px(x + 8, y + 8, color); put_px(x + 9, y + 8, color);
+    put_px(x + 8, y + 9, color); put_px(x + 9, y + 9, color); put_px(x + 10, y + 9, color);
+    put_px(x + 9, y + 10, color); put_px(x + 10, y + 10, color);
 }
 
 uint32_t utf8_next(const char **p) {
     const unsigned char *s = (const unsigned char *)(*p);
     if (!s || *s == 0) return 0;
-
     unsigned char c0 = *s++;
     if (c0 < 0x80) {
         *p = (const char *)s;
@@ -93,12 +240,8 @@ uint32_t utf8_next(const char **p) {
         *p = (const char *)s;
         return '?';
     }
-    if ((c0 & 0xF8) == 0xF0) {
-        if (s[0] && s[1] && s[2]) {
-            *p = (const char *)(s + 3);
-        } else {
-            *p = (const char *)s;
-        }
+    if ((c0 & 0xF8) == 0xF0 && s[0] && s[1] && s[2]) {
+        *p = (const char *)(s + 3);
         return '?';
     }
     *p = (const char *)s;
@@ -120,9 +263,12 @@ static int is_fullwidth_cp(uint32_t cp) {
 
 int font_char_width(uint32_t cp) {
     if (cp == 0) return 0;
-    if (cp < 0x80) return 6;
-    if (is_fullwidth_cp(cp)) return 12;
-    return 6; /* IPA / half-width extended symbols */
+    if (cp < 0x80) {
+        if (cp < 0x20 || cp > 0x7E) cp = '?';
+        return (int)g_font_body_meta[cp - 0x20].width;
+    }
+    if (is_fullwidth_cp(cp)) return FONT_CJK_SZ;
+    return 8; /* Smooth 8px slot for IPA & extended Latin */
 }
 
 int font_measure_utf8(const char *s) {
@@ -135,14 +281,39 @@ int font_measure_utf8(const char *s) {
     return w;
 }
 
-static const uint8_t *find_builtin_glyph(uint16_t cp) {
+int font_measure_head(const char *s) {
+    int w = 0;
+    while (*s) {
+        unsigned char c = (unsigned char)*s++;
+        if (c < 0x20 || c > 0x7E) c = '?';
+        w += (int)g_font_head_meta[c - 0x20].width;
+    }
+    return w;
+}
+
+static int find_core_glyph(uint16_t cp, uint8_t out_bmp[FONT_CJK_BYTES]) {
     int lo = 0;
     int hi = (int)g_font_extra_count - 1;
     while (lo <= hi) {
         int mid = (lo + hi) >> 1;
         uint16_t v = g_font_extra_cps[mid];
         if (v == cp) {
-            return g_font_extra_bmp + (mid * 24);
+            int blk = mid / GLYPH_BLOCK_SIZE;
+            int idx_in_blk = mid % GLYPH_BLOCK_SIZE;
+            if (blk != g_core_gblk_loaded) {
+                const BlockDesc *bd = &g_font_extra_blocks[blk];
+                const uint8_t *src = g_font_extra_blob + bd->off;
+                if (bd->comp_len == 0) {
+                    memcpy(g_core_gblk_dec, src, bd->raw_len);
+                } else {
+                    if (lz4lite_decompress(src, (int)bd->comp_len, g_core_gblk_dec, (int)sizeof(g_core_gblk_dec)) < 0) {
+                        return 0;
+                    }
+                }
+                g_core_gblk_loaded = blk;
+            }
+            memcpy(out_bmp, g_core_gblk_dec + idx_in_blk * FONT_CJK_BYTES, FONT_CJK_BYTES);
+            return 1;
         }
         if (v < cp) lo = mid + 1;
         else hi = mid - 1;
@@ -150,54 +321,58 @@ static const uint8_t *find_builtin_glyph(uint16_t cp) {
     return 0;
 }
 
-static void draw_ascii_6x12(int x, int y, uint32_t cp, uint16_t color) {
-    if (cp < 0x20 || cp > 0x7E) cp = '?';
-    const uint8_t *rows = g_font_ascii_6x12[cp - 0x20];
-    for (int ry = 0; ry < 12; ry++) {
-        uint8_t bits = rows[ry];
-        if (!bits) continue;
-        for (int rx = 0; rx < 6; rx++) {
-            if (bits & (0x80 >> rx)) {
-                put_px(x + rx, y + ry, color);
-            }
+static void draw_prop_glyph(int x, int y, const PropGlyphMeta *m, const uint8_t *data, int h, uint16_t color) {
+    if (m->stride == 0) return;
+    const uint8_t *p = data + m->offset;
+    for (int ry = 0; ry < h; ry++) {
+        const uint8_t *row = p + ry * m->stride;
+        for (int rx = 0; rx < m->width; rx++) {
+            int q = (row[rx >> 2] >> (6 - ((rx & 3) << 1))) & 0x03;
+            if (q) blend_px(x + rx, y + ry, color, q);
         }
     }
 }
 
-static void draw_bmp_12x12(int x, int y, const uint8_t *bmp, int adv, uint16_t color) {
-    for (int ry = 0; ry < 12; ry++) {
-        uint16_t bits = ((uint16_t)bmp[ry * 2] << 8) | bmp[ry * 2 + 1];
-        if (!bits) continue;
+static void draw_cjk_14_aa(int x, int y, const uint8_t *bmp, int adv, uint16_t color) {
+    for (int ry = 0; ry < FONT_CJK_SZ; ry++) {
+        const uint8_t *row = bmp + ry * 4;
         for (int rx = 0; rx < adv; rx++) {
-            if (bits & (0x8000 >> rx)) {
-                put_px(x + rx, y + ry, color);
-            }
+            int q = (row[rx >> 2] >> (6 - ((rx & 3) << 1))) & 0x03;
+            if (q) blend_px(x + rx, y + ry, color, q);
         }
     }
 }
 
 static void draw_cp(int x, int y, uint32_t cp, int adv, uint16_t color) {
     if (cp < 0x80) {
-        draw_ascii_6x12(x, y, cp, color);
+        if (cp < 0x20 || cp > 0x7E) cp = '?';
+        draw_prop_glyph(x, y, &g_font_body_meta[cp - 0x20], g_font_body_data, FONT_BODY_H, color);
         return;
     }
     if (cp <= 0xFFFF) {
         uint16_t u16 = (uint16_t)cp;
-        const uint8_t *bmp = find_builtin_glyph(u16);
-        if (bmp) {
-            draw_bmp_12x12(x, y, bmp, adv, color);
+        uint32_t slot = u16 & (HOT_CACHE_SLOTS - 1);
+        if (g_hot_cache[slot].valid && g_hot_cache[slot].cp == u16) {
+            draw_cjk_14_aa(x, y, g_hot_cache[slot].bmp, adv, color);
             return;
         }
+        uint8_t bmp[FONT_CJK_BYTES];
+        int ok = 0;
         if (g_ext_glyph_cb) {
-            uint8_t ext_buf[24];
-            if (g_ext_glyph_cb(u16, ext_buf)) {
-                draw_bmp_12x12(x, y, ext_buf, adv, color);
-                return;
-            }
+            ok = g_ext_glyph_cb(u16, bmp);
+        }
+        if (!ok) {
+            ok = find_core_glyph(u16, bmp);
+        }
+        if (ok) {
+            g_hot_cache[slot].cp = u16;
+            g_hot_cache[slot].valid = 1;
+            memcpy(g_hot_cache[slot].bmp, bmp, FONT_CJK_BYTES);
+            draw_cjk_14_aa(x, y, bmp, adv, color);
+            return;
         }
     }
-    /* Missing glyph fallback box */
-    fb_draw_rect(x + 1, y + 2, adv - 2, 9, color);
+    fb_draw_rect(x + 1, y + 2, adv - 2, 10, color);
 }
 
 int font_draw_text(int x, int y, int max_x, const char *s, uint16_t color) {
@@ -207,45 +382,28 @@ int font_draw_text(int x, int y, int max_x, const char *s, uint16_t color) {
     while (*p && *p != '\n') {
         uint32_t cp = utf8_next(&p);
         int adv = font_char_width(cp);
-        if (max_x > 0 && cx + adv > max_x) {
-            break;
-        }
+        if (max_x > 0 && cx + adv > max_x) break;
         draw_cp(cx, y, cp, adv, color);
         cx += adv;
     }
     return cx;
 }
 
-int font_draw_ascii_scaled(int x, int y, int max_x, const char *s, uint16_t color, int scale) {
+int font_draw_head(int x, int y, int max_x, const char *s, uint16_t color) {
     if (!g_vram || !s) return x;
-    if (scale < 1) scale = 1;
     int cx = x;
     while (*s) {
         unsigned char c = (unsigned char)*s++;
         if (c < 0x20 || c > 0x7E) c = '?';
-        int adv = 6 * scale;
-        if (max_x > 0 && cx + adv > max_x) break;
-        const uint8_t *rows = g_font_ascii_6x12[c - 0x20];
-        for (int ry = 0; ry < 12; ry++) {
-            uint8_t bits = rows[ry];
-            if (!bits) continue;
-            for (int rx = 0; rx < 6; rx++) {
-                if (bits & (0x80 >> rx)) {
-                    if (scale == 1) {
-                        put_px(cx + rx, y + ry, color);
-                    } else {
-                        fb_fill_rect(cx + rx * scale, y + ry * scale, scale, scale, color);
-                    }
-                }
-            }
-        }
-        cx += adv;
+        const PropGlyphMeta *m = &g_font_head_meta[c - 0x20];
+        if (max_x > 0 && cx + m->width > max_x) break;
+        draw_prop_glyph(cx, y, m, g_font_head_data, FONT_HEAD_H, color);
+        cx += m->width;
     }
     return cx;
 }
 
 static int is_pos_token(const char *s, int *out_len) {
-    /* Detect concise part-of-speech prefixes like "n. ", "vt. ", "vi. ", "adj. ", "adv. " */
     int i = 0;
     while (i < 8 && ((s[i] >= 'a' && s[i] <= 'z') || s[i] == '/')) i++;
     if (i > 0 && i <= 6 && s[i] == '.') {
@@ -259,13 +417,12 @@ int font_draw_wrapped(int x, int y, int max_w, int line_h,
                       const char *text, uint16_t color,
                       int skip_lines, int max_lines,
                       int color_pos_prefix, uint16_t pos_color) {
-    if (!text || !*text || max_w <= 12) return 0;
+    if (!text || !*text || max_w <= 16) return 0;
 
     int line_idx = 0;
     const char *p = text;
 
     while (*p) {
-        /* Start of a paragraph/logical source line */
         const char *line_start = p;
         int cur_w = 0;
         const char *last_space = 0;
@@ -273,48 +430,38 @@ int font_draw_wrapped(int x, int y, int max_w, int line_h,
         const char *line_end = p;
 
         int pos_len = 0;
-        int at_para_start = 1;
-        if (color_pos_prefix && is_pos_token(line_start, &pos_len)) {
-            at_para_start = 1;
-        } else {
-            pos_len = 0;
-        }
+        int has_pos = (color_pos_prefix && is_pos_token(line_start, &pos_len));
 
         while (*p && *p != '\n') {
-            const char *char_start = p;
+            const char *cs = p;
             uint32_t cp = utf8_next(&p);
             int adv = font_char_width(cp);
-
-            if (cur_w + adv > max_w && char_start > line_start) {
-                /* Break at last ASCII space if close enough, otherwise hard-wrap */
-                if (last_space && last_space > line_start && (char_start - last_space) <= 18) {
+            if (cur_w + adv > max_w && cs > line_start) {
+                if (last_space && last_space > line_start && (cs - last_space) <= 20) {
                     line_end = last_space;
                     p = last_space_after;
                 } else {
-                    line_end = char_start;
-                    p = char_start;
+                    line_end = cs;
+                    p = cs;
                 }
                 break;
             }
             cur_w += adv;
             line_end = p;
             if (cp == ' ') {
-                last_space = char_start;
+                last_space = cs;
                 last_space_after = p;
             }
         }
+        int hit_nl = (*p == '\n');
+        if (hit_nl) p++;
 
-        if (*p == '\n') {
-            p++;
-        }
-
-        /* Draw this visual line if within visible scroll window */
         if (line_idx >= skip_lines && line_idx < skip_lines + max_lines && g_vram) {
             int dy = y + (line_idx - skip_lines) * line_h;
             int cx = x;
             const char *q = line_start;
             while (q < line_end) {
-                int in_pos = (at_para_start && pos_len > 0 && (q - line_start) < pos_len);
+                int in_pos = (has_pos && (q - line_start) < pos_len);
                 uint32_t cp = utf8_next(&q);
                 int adv = font_char_width(cp);
                 draw_cp(cx, dy, cp, adv, in_pos ? pos_color : color);
@@ -323,19 +470,13 @@ int font_draw_wrapped(int x, int y, int max_w, int line_h,
         }
         line_idx++;
 
-        /* Subsequent wrapped lines of the same paragraph do not highlight POS prefix */
-        if (p > line_start && *(p - 1) != '\n') {
-            /* Continue wrapping remainder of the same paragraph */
+        if (!hit_nl) {
             while (*p) {
                 const char *sub_start = p;
-                /* Skip a leading space after soft wrap */
                 while (*sub_start == ' ') sub_start++;
                 p = sub_start;
                 if (*p == '\0') break;
-                if (*p == '\n') {
-                    p++;
-                    break;
-                }
+                if (*p == '\n') { p++; break; }
 
                 cur_w = 0;
                 last_space = 0;
@@ -346,7 +487,7 @@ int font_draw_wrapped(int x, int y, int max_w, int line_h,
                     uint32_t cp = utf8_next(&p);
                     int adv = font_char_width(cp);
                     if (cur_w + adv > max_w && cs > sub_start) {
-                        if (last_space && last_space > sub_start && (cs - last_space) <= 18) {
+                        if (last_space && last_space > sub_start && (cs - last_space) <= 20) {
                             line_end = last_space;
                             p = last_space_after;
                         } else {
@@ -362,8 +503,8 @@ int font_draw_wrapped(int x, int y, int max_w, int line_h,
                         last_space_after = p;
                     }
                 }
-                int hit_nl = (*p == '\n');
-                if (hit_nl) p++;
+                int sub_nl = (*p == '\n');
+                if (sub_nl) p++;
 
                 if (line_idx >= skip_lines && line_idx < skip_lines + max_lines && g_vram) {
                     int dy = y + (line_idx - skip_lines) * line_h;
@@ -377,7 +518,7 @@ int font_draw_wrapped(int x, int y, int max_w, int line_h,
                     }
                 }
                 line_idx++;
-                if (hit_nl) break;
+                if (sub_nl) break;
             }
         }
     }

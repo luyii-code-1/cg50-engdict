@@ -1,7 +1,7 @@
-"""Build built-in C dictionary + 12x12 bitmap font AND external DICT.DAT from ECDICT CSV.
+"""EngDict v2 Builder: LZ4-lite compressed dictionary + 2-bit AA fonts + Pinyin index.
 
-License note: ECDICT (https://github.com/skywind3000/ECDICT) is MIT-licensed.
-Fonts rendered from Windows SimSun (fallback: Microsoft YaHei / SimHei) into 1-bit bitmaps.
+Data source: ECDICT (https://github.com/skywind3000/ECDICT, MIT License).
+Fonts rendered into 4-level (2-bit) anti-aliased bitmaps for smooth RGB565 blending on fx-CG50.
 """
 from __future__ import annotations
 
@@ -12,9 +12,15 @@ import struct
 import sys
 from pathlib import Path
 from PIL import Image, ImageDraw, ImageFont
+from pypinyin import lazy_pinyin
 
 EXT_MAGIC = b"CGDC"
-EXT_VERSION = 1
+EXT_VERSION = 2
+
+DICT_BLOCK_SIZE = 24
+GLYPH_BLOCK_SIZE = 32
+PY_BLOCK_SIZE = 32
+KEY_PREFIX_LEN = 16
 
 MAX_WORD = 38
 MAX_PHON = 60
@@ -22,67 +28,233 @@ MAX_ZH = 280
 MAX_EN = 220
 MAX_TAG = 22
 
-# Compact display tags in priority order
 TAG_ORDER = ("ox", "zk", "gk", "cet4", "cet6", "ky", "ielts", "toefl", "gre")
 
 
-def find_cjk_font() -> str:
-    candidates = [
-        "C:/Windows/Fonts/simsun.ttc",
-        "C:/Windows/Fonts/simhei.ttf",
-        "C:/Windows/Fonts/msyh.ttc",
-        "C:/Windows/Fonts/Deng.ttf",
-    ]
-    for p in candidates:
-        if Path(p).exists():
-            return p
-    raise FileNotFoundError("No CJK font found in C:/Windows/Fonts/")
+# ---------------------------------------------------------------------------
+# Fast LZ4-lite compressor & Python reference decoder (exact match to C code)
+# ---------------------------------------------------------------------------
+def _emit_len(out: bytearray, extra: int):
+    while extra >= 255:
+        out.append(255)
+        extra -= 255
+    out.append(extra)
 
 
-def find_ipa_font() -> str:
-    # Segoe UI / Arial / Consolas cover standard IPA symbols well
-    candidates = [
-        "C:/Windows/Fonts/segoeui.ttf",
-        "C:/Windows/Fonts/arial.ttf",
-        "C:/Windows/Fonts/DejaVuSans.ttf",
-        "C:/Windows/Fonts/consola.ttf",
-    ]
-    for p in candidates:
-        if Path(p).exists():
-            return p
-    return find_cjk_font()
+def lz4lite_compress(data: bytes) -> bytes:
+    n = len(data)
+    if n < 8:
+        return b""
+    out = bytearray()
+    ht: dict[bytes, int] = {}
+    anchor = 0
+    i = 0
+    limit = n - 5
+
+    while i < limit:
+        key = data[i : i + 4]
+        prev = ht.get(key)
+        ht[key] = i
+        if prev is not None and 0 < i - prev <= 65535 and data[prev : prev + 4] == key:
+            # Extend match greedily
+            mlen = 4
+            max_mlen = n - i
+            while mlen < max_mlen and data[prev + mlen] == data[i + mlen]:
+                mlen += 1
+            off = i - prev
+            lit_len = i - anchor
+            tok_lit = min(lit_len, 15)
+            tok_mat = min(mlen - 4, 15)
+            out.append((tok_lit << 4) | tok_mat)
+            if tok_lit == 15:
+                _emit_len(out, lit_len - 15)
+            out.extend(data[anchor:i])
+            out.append((off >> 8) & 0xFF)
+            out.append(off & 0xFF)
+            if tok_mat == 15:
+                _emit_len(out, (mlen - 4) - 15)
+            i += mlen
+            anchor = i
+            if i < limit:
+                ht[data[i - 2 : i + 2]] = i - 2
+        else:
+            i += 1
+
+    lit_len = n - anchor
+    tok_lit = min(lit_len, 15)
+    out.append(tok_lit << 4)
+    if tok_lit == 15:
+        _emit_len(out, lit_len - 15)
+    out.extend(data[anchor:n])
+    return bytes(out)
 
 
-def find_ascii_font() -> str:
-    candidates = [
-        "C:/Windows/Fonts/consola.ttf",
-        "C:/Windows/Fonts/cour.ttf",
-        "C:/Windows/Fonts/simsun.ttc",
-    ]
-    for p in candidates:
-        if Path(p).exists():
-            return p
-    raise FileNotFoundError("No ASCII font found")
+def lz4lite_decompress(src: bytes) -> bytes:
+    sp = 0
+    sn = len(src)
+    dst = bytearray()
+    while sp < sn:
+        tok = src[sp]
+        sp += 1
+        lit_len = tok >> 4
+        if lit_len == 15:
+            while True:
+                b = src[sp]
+                sp += 1
+                lit_len += b
+                if b != 255:
+                    break
+        dst.extend(src[sp : sp + lit_len])
+        sp += lit_len
+        if sp >= sn:
+            break
+        off = (src[sp] << 8) | src[sp + 1]
+        sp += 2
+        mlen = (tok & 0x0F) + 4
+        if (tok & 0x0F) == 15:
+            while True:
+                b = src[sp]
+                sp += 1
+                mlen += b
+                if b != 255:
+                    break
+        start = len(dst) - off
+        for k in range(mlen):
+            dst.append(dst[start + k])
+    return bytes(dst)
 
 
+def pack_block(raw: bytes) -> tuple[bytes, int, int]:
+    """Returns (payload_bytes, comp_len_or_0_if_raw, raw_len)."""
+    comp = lz4lite_compress(raw)
+    if comp and len(comp) < len(raw):
+        assert lz4lite_decompress(comp) == raw, "LZ4-lite roundtrip failed!"
+        return comp, len(comp), len(raw)
+    return raw, 0, len(raw)
+
+
+# ---------------------------------------------------------------------------
+# Font rendering (2-bit anti-aliased: levels 0, 1, 2, 3)
+# ---------------------------------------------------------------------------
+def quantize_2bit(v: int) -> int:
+    if v < 36:
+        return 0
+    if v < 118:
+        return 1
+    if v < 204:
+        return 2
+    return 3
+
+
+def pack_2bit_rows(img: Image.Image, w: int, h: int) -> bytes:
+    stride = (w * 2 + 7) // 8
+    out = bytearray(stride * h)
+    for y in range(h):
+        row_off = y * stride
+        for x in range(w):
+            q = quantize_2bit(img.getpixel((x, y)))
+            if q:
+                byte_idx = row_off + (x >> 2)
+                shift = 6 - ((x & 3) << 1)
+                out[byte_idx] |= q << shift
+    return bytes(out)
+
+
+def render_prop_ascii(font_path: str, font_size: int, cell_h: int, baseline_y: int):
+    font = ImageFont.truetype(font_path, font_size)
+    # Ascent metric for consistent baseline alignment across all characters
+    ascent, _ = font.getmetrics()
+    meta = []  # (width, stride, offset)
+    blob = bytearray()
+    for code in range(0x20, 0x7F):
+        ch = chr(code)
+        if ch == " ":
+            adv = max(4, cell_h // 4)
+            meta.append((adv, 0, len(blob)))
+            continue
+        adv = max(2, int(round(font.getlength(ch))))
+        img = Image.new("L", (adv + 2, cell_h), 0)
+        d = ImageDraw.Draw(img)
+        d.text((0, baseline_y - ascent), ch, font=font, fill=255)
+        # Crop strictly to adv (or expand by 1 if rightmost pixel lit)
+        bbox = img.getbbox()
+        w = adv
+        if bbox and bbox[2] > w:
+            w = min(bbox[2], adv + 2)
+        stride = (w * 2 + 7) // 8
+        raw = pack_2bit_rows(img, w, cell_h)
+        meta.append((w, stride, len(blob)))
+        blob.extend(raw)
+    return meta, bytes(blob)
+
+
+def is_fullwidth(cp: int) -> bool:
+    return (
+        0x2E80 <= cp <= 0x9FFF
+        or 0xF900 <= cp <= 0xFAFF
+        or 0x3000 <= cp <= 0x303F
+        or 0xFF00 <= cp <= 0xFFEF
+        or cp in (0x2014, 0x2018, 0x2019, 0x201C, 0x201D, 0x2026, 0x2605, 0x2606)
+    )
+
+
+def render_cjk_14_aa(cps: list[int], cjk_font_path: str, ipa_font_path: str) -> list[bytes]:
+    # 14x14 cell, 2 bits/px -> 4 bytes/row (16 px padded), 56 bytes/glyph (compresses well!)
+    cjk_font = ImageFont.truetype(cjk_font_path, 13)
+    cjk_asc, _ = cjk_font.getmetrics()
+    ipa_font = ImageFont.truetype(ipa_font_path, 13)
+    ipa_asc, _ = ipa_font.getmetrics()
+
+    out = []
+    for cp in cps:
+        ch = chr(cp)
+        img = Image.new("L", (14, 14), 0)
+        d = ImageDraw.Draw(img)
+        if is_fullwidth(cp):
+            bbox = d.textbbox((0, 0), ch, font=cjk_font)
+            tw = bbox[2] - bbox[0]
+            x = (14 - tw) // 2 - bbox[0]
+            y = 12 - cjk_asc
+            d.text((x, y), ch, font=cjk_font, fill=255)
+            # Boost slightly for crispness on LCD
+            if img.getbbox() is None:
+                d.text((1, 0), ch, font=ipa_font, fill=255)
+            # Slight contrast gamma boost so thin strokes stay dark & legible
+            img = img.point(lambda v: min(255, int(v * 1.18)) if v > 20 else 0)
+        else:
+            # Half-width IPA / extended Latin (centered in 8px slot!)
+            bbox = d.textbbox((0, 0), ch, font=ipa_font)
+            tw = bbox[2] - bbox[0]
+            slot = 8 if tw <= 8 else 10
+            x = max(0, (slot - tw) // 2) - bbox[0]
+            y = 11 - ipa_asc
+            d.text((x, y), ch, font=ipa_font, fill=255)
+            if img.getbbox() is None:
+                d.text((0, 12 - cjk_asc), ch, font=cjk_font, fill=255)
+            img = img.point(lambda v: min(255, int(v * 1.15)) if v > 20 else 0)
+
+        out.append(pack_2bit_rows(img, 14, 14))  # 56 bytes (stride=4, h=14)
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Dictionary parsing & Pinyin index extraction
+# ---------------------------------------------------------------------------
 def clean_zh(raw: str, max_bytes: int = MAX_ZH) -> str:
     if not raw:
         return ""
-    # ECDICT uses literal '\n' / '\r' escapes inside CSV cells
     s = raw.replace("\\r", "").replace("\\n", "\n").replace("\r", "")
     lines = []
     for line in s.split("\n"):
         line = line.strip()
         if not line:
             continue
-        # Drop noisy web/rare tags to keep cards clean & compact
         if line.startswith("[网络]") or line.startswith("[人名]") or line.startswith("[地名]"):
             continue
         lines.append(line)
         if len(lines) >= 4:
             break
     out = "\n".join(lines)
-    # Trim cleanly on UTF-8 char boundary
     while len(out.encode("utf-8")) > max_bytes and out:
         out = out[:-1]
     return out.strip()
@@ -97,7 +269,6 @@ def clean_en(raw: str, max_bytes: int = MAX_EN) -> str:
         line = line.strip()
         if not line:
             continue
-        # Keep ASCII-friendly definition lines
         line = "".join(ch if 32 <= ord(ch) <= 126 else " " for ch in line)
         line = re.sub(r"\s+", " ", line).strip()
         if line:
@@ -111,14 +282,11 @@ def clean_en(raw: str, max_bytes: int = MAX_EN) -> str:
 
 
 def clean_phon(raw: str) -> str:
-    s = (raw or "").strip().replace("\\n", " ")
-    # Keep first pronunciation if separated by ';' or ','
+    s = (raw or "").strip().replace("\\r", "").replace("\\n", " ")
     s = s.split(";")[0].strip()
     if len(s) > 24:
         s = s.split(",")[0].strip()
-    # Replace rare combining chars or fullwidth punctuation
     s = s.replace("ˊ", "ˈ").replace("ˋ", "ˌ").replace("ә", "ə").replace("ɡ", "g")
-    # Limit length
     while len(s.encode("utf-8")) > MAX_PHON and s:
         s = s[:-1]
     return s
@@ -138,304 +306,18 @@ def normalize_row(row: dict, keep_en: bool = True) -> dict | None:
         return None
     if not re.fullmatch(r"[A-Za-z][A-Za-z'\-\.]*", w):
         return None
-    # Skip abbreviations like "a.m." duplicates or pure uppercase acronyms > 5 chars? Keep reasonable ones
     zh = clean_zh(row.get("translation") or "")
     en = clean_en(row.get("definition") or "") if keep_en else ""
     if not zh and not en:
         return None
-    # Skip verbose inflected-only entries that just say "过去式"/"现在分词" if we want core words cleanly
     phon = clean_phon(row.get("phonetic") or "")
     tag = build_tag(row)
-    return {
-        "word": w,
-        "key": w.lower(),
-        "phon": phon,
-        "zh": zh,
-        "en": en,
-        "tag": tag,
-    }
+    return {"word": w, "key": w.lower(), "phon": phon, "zh": zh, "en": en, "tag": tag}
 
 
 def is_core_word(row: dict) -> bool:
     tags = set((row.get("tag") or "").split())
-    if row.get("oxford") == "1":
-        return True
-    if tags & {"zk", "gk"}:
-        return True
-    return False
-
-
-def is_ext_word(row: dict) -> bool:
-    tags = set((row.get("tag") or "").split())
-    if row.get("oxford") == "1":
-        return True
-    if tags & {"zk", "gk", "cet4", "cet6", "ky", "toefl", "ielts", "gre"}:
-        return True
-    try:
-        collins = int(row.get("collins") or 0)
-    except ValueError:
-        collins = 0
-    if collins >= 2:
-        return True
-    try:
-        frq = int(row.get("frq") or 0)
-    except ValueError:
-        frq = 0
-    return 0 < frq <= 15000
-
-
-def dedup_and_sort(entries: list[dict]) -> list[dict]:
-    # Prefer lowercase headword when duplicates collide case-insensitively
-    best: dict[str, dict] = {}
-    for e in entries:
-        k = e["key"]
-        if k not in best:
-            best[k] = e
-        else:
-            prev = best[k]
-            prev_score = (1 if prev["word"].islower() else 0, len(prev["zh"]) > 0, len(prev["phon"]) > 0, len(prev["tag"]))
-            cur_score = (1 if e["word"].islower() else 0, len(e["zh"]) > 0, len(e["phon"]) > 0, len(e["tag"]))
-            if cur_score > prev_score:
-                best[k] = e
-    return sorted(best.values(), key=lambda x: x["key"])
-
-
-def collect_extra_codepoints(entries: list[dict]) -> list[int]:
-    cps: set[int] = set()
-    # Always include useful UI symbols & Chinese UI labels used in C code!
-    ui_chars = (
-        "★☆·—…“”‘’（）【】《》，。；：？！、～／－＋×÷→←↑↓✓✗"
-        "英汉词典搜索历史收藏随机测试显示隐藏返回清空跳转切换主题浅深核心外置"
-        "未找到匹配词条按查看详情无释义空"
-        "单词释义音标标签共条第页"
-        "ˈˌːæɑɒɔəɜɪʊʌθðʃʒŋɾɫʔ"
-    )
-    for ch in ui_chars:
-        cp = ord(ch)
-        if 0x80 <= cp <= 0xFFFF:
-            cps.add(cp)
-    for e in entries:
-        for field in ("phon", "zh", "en", "tag"):
-            for ch in e[field]:
-                cp = ord(ch)
-                if 0x80 <= cp <= 0xFFFF:
-                    cps.add(cp)
-    return sorted(cps)
-
-
-def render_ascii_6x12(font_path: str) -> list[list[int]]:
-    # Use a crisp pixel-aligned monospace font rendered into 6x12 cells
-    font = ImageFont.truetype(font_path, 11)
-    glyphs: list[list[int]] = []
-    for code in range(0x20, 0x7F):
-        ch = chr(code)
-        img = Image.new("L", (6, 12), 0)
-        d = ImageDraw.Draw(img)
-        if ch != " ":
-            # Center horizontally and align baseline nicely
-            bbox = d.textbbox((0, 0), ch, font=font)
-            tw = bbox[2] - bbox[0]
-            x = (6 - tw) // 2 - bbox[0]
-            # Fixed baseline y=0 gives consistent height across ascenders/descenders
-            d.text((x, 0), ch, font=font, fill=255)
-        rows = []
-        for y in range(12):
-            b = 0
-            for x in range(6):
-                if img.getpixel((x, y)) >= 110:
-                    b |= 0x80 >> x
-            rows.append(b)
-        glyphs.append(rows)
-    return glyphs
-
-
-def is_cjk_or_fullwidth(cp: int) -> bool:
-    return (
-        0x2E80 <= cp <= 0x9FFF
-        or 0xF900 <= cp <= 0xFAFF
-        or 0x3000 <= cp <= 0x303F
-        or 0xFF00 <= cp <= 0xFFEF
-        or cp in (0x2014, 0x2018, 0x2019, 0x201C, 0x201D, 0x2026, 0x2605, 0x2606)
-    )
-
-
-def render_extra_12x12(cps: list[int], cjk_font_path: str, ipa_font_path: str) -> list[bytes]:
-    # SimSun at 12px uses authentic embedded 12x12 pixel bitmap strikes!
-    cjk_font = ImageFont.truetype(cjk_font_path, 12)
-    ipa_font = ImageFont.truetype(ipa_font_path, 11)
-    # Render to 1-bit using threshold; for SimSun 12px use fontmode='1' (true crisp bitmap!)
-    out: list[bytes] = []
-    for cp in cps:
-        ch = chr(cp)
-        img = Image.new("L", (12, 12), 0)
-        d = ImageDraw.Draw(img)
-        if is_cjk_or_fullwidth(cp):
-            d.fontmode = "1"
-            d.text((0, 0), ch, font=cjk_font, fill=255)
-            thresh = 100
-            # Fallback if glyph came out completely blank (e.g., star symbols)
-            if img.getbbox() is None:
-                d.fontmode = "L"
-                d.text((1, 0), ch, font=ipa_font, fill=255)
-                thresh = 96
-        else:
-            # IPA / Latin extended symbols (half-width centered inside 6x12 or 8x12 slot, stored left-aligned)
-            d.fontmode = "L"
-            bbox = d.textbbox((0, 0), ch, font=ipa_font)
-            tw = bbox[2] - bbox[0]
-            x = max(0, (6 - tw) // 2) - bbox[0] if tw <= 7 else max(0, (8 - tw) // 2) - bbox[0]
-            d.text((x, -1), ch, font=ipa_font, fill=255)
-            thresh = 96
-            if img.getbbox() is None:
-                d.fontmode = "1"
-                d.text((0, 0), ch, font=cjk_font, fill=255)
-                thresh = 100
-
-        buf = bytearray(24)
-        for y in range(12):
-            row_bits = 0
-            for x in range(12):
-                if img.getpixel((x, y)) >= thresh:
-                    row_bits |= 0x8000 >> x
-            buf[y * 2] = (row_bits >> 8) & 0xFF
-            buf[y * 2 + 1] = row_bits & 0xFF
-        out.append(bytes(buf))
-    return out
-
-
-def pack_entry(e: dict) -> bytes:
-    return (
-        e["word"].encode("utf-8") + b"\x00"
-        + e["phon"].encode("utf-8") + b"\x00"
-        + e["zh"].encode("utf-8") + b"\x00"
-        + e["en"].encode("utf-8") + b"\x00"
-        + e["tag"].encode("utf-8") + b"\x00"
-    )
-
-
-def write_builtin_c(entries: list[dict], out_path: Path):
-    offsets = []
-    blob = bytearray()
-    for e in entries:
-        offsets.append(len(blob))
-        blob.extend(pack_entry(e))
-
-    lines = [
-        "#include <stdint.h>",
-        '#include "dict_data.h"',
-        "",
-        f"const uint32_t g_builtin_word_count = {len(entries)}u;",
-        "",
-        "const uint32_t g_builtin_offsets[] = {",
-    ]
-    for i in range(0, len(offsets), 12):
-        chunk = ", ".join(f"{o}u" for o in offsets[i : i + 12])
-        lines.append(f"    {chunk},")
-    lines.append("};")
-    lines.append("")
-    lines.append("const uint8_t g_builtin_blob[] = {")
-    for i in range(0, len(blob), 20):
-        chunk = ", ".join(f"0x{b:02X}" for b in blob[i : i + 20])
-        lines.append(f"    {chunk},")
-    lines.append("};")
-    lines.append("")
-    out_path.write_text("\n".join(lines), encoding="utf-8")
-    print(f"Wrote {out_path.name}: {len(entries)} words, blob={len(blob):,} bytes, index={len(offsets)*4:,} bytes")
-
-
-def write_font_c(ascii_glyphs: list[list[int]], cps: list[int], bmps: list[bytes], out_path: Path):
-    lines = [
-        "#include <stdint.h>",
-        '#include "font_cjk.h"',
-        "",
-        "const uint8_t g_font_ascii_6x12[95][12] = {",
-    ]
-    for i, rows in enumerate(ascii_glyphs):
-        ch = chr(0x20 + i)
-        if ch in ("\\", "*"):
-            comment = f"0x{0x20+i:02X}"
-        else:
-            comment = ch
-        vals = ", ".join(f"0x{b:02X}" for b in rows)
-        lines.append(f"    {{{vals}}}, /* {comment} */")
-    lines.append("};")
-    lines.append("")
-    lines.append(f"const uint32_t g_font_extra_count = {len(cps)}u;")
-    lines.append("const uint16_t g_font_extra_cps[] = {")
-    for i in range(0, len(cps), 12):
-        chunk = ", ".join(f"0x{cp:04X}" for cp in cps[i : i + 12])
-        lines.append(f"    {chunk},")
-    lines.append("};")
-    lines.append("")
-    lines.append("const uint8_t g_font_extra_bmp[] = {")
-    for bmp in bmps:
-        vals = ", ".join(f"0x{b:02X}" for b in bmp)
-        lines.append(f"    {vals},")
-    lines.append("};")
-    lines.append("")
-    out_path.write_text("\n".join(lines), encoding="utf-8")
-    total = 95 * 12 + len(cps) * 2 + len(bmps) * 24
-    print(f"Wrote {out_path.name}: {len(cps)} extra glyphs, raw={total:,} bytes")
-
-
-def write_ext_dict(entries: list[dict], cps: list[int], bmps: list[bytes], out_path: Path):
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    header_size = 32
-    index_off = header_size
-    index_size = len(entries) * 4
-    data_off = index_off + index_size
-
-    offsets = []
-    blob = bytearray()
-    for e in entries:
-        offsets.append(len(blob))
-        blob.extend(pack_entry(e))
-
-    # Align glyph tables to 4 bytes
-    while (data_off + len(blob)) % 4 != 0:
-        blob.append(0)
-    glyph_cp_off = data_off + len(blob)
-    glyph_bmp_off = glyph_cp_off + len(cps) * 2
-    if glyph_bmp_off % 2 != 0:
-        glyph_bmp_off += 1
-
-    header = struct.pack(
-        ">4sIIIIIII",
-        EXT_MAGIC,
-        EXT_VERSION,
-        len(entries),
-        len(cps),
-        index_off,
-        data_off,
-        glyph_cp_off,
-        glyph_bmp_off,
-    )
-    assert len(header) == header_size
-
-    with open(out_path, "wb") as f:
-        f.write(header)
-        for o in offsets:
-            f.write(struct.pack(">I", o))
-        f.write(blob)
-        for cp in cps:
-            f.write(struct.pack(">H", cp))
-        while f.tell() < glyph_bmp_off:
-            f.write(b"\x00")
-        for bmp in bmps:
-            f.write(bmp)
-
-    size = out_path.stat().st_size
-    print(f"Wrote {out_path}: {len(entries)} words, {len(cps)} glyphs, total={size:,} bytes ({size/1024/1024:.2f} MB)")
-
-
-def write_core_csv(entries: list[dict], out_path: Path):
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    with open(out_path, "w", encoding="utf-8", newline="") as f:
-        w = csv.writer(f)
-        w.writerow(["word", "phonetic", "zh", "en", "tag"])
-        for e in entries:
-            w.writerow([e["word"], e["phon"], e["zh"], e["en"], e["tag"]])
-    print(f"Wrote {out_path}: {len(entries)} rows ({out_path.stat().st_size:,} bytes)")
+    return row.get("oxford") == "1" or bool(tags & {"zk", "gk"})
 
 
 def ext_rank(row: dict) -> tuple:
@@ -466,80 +348,402 @@ def ext_rank(row: dict) -> tuple:
     )
 
 
+def dedup_and_sort(entries: list[dict]) -> list[dict]:
+    best: dict[str, dict] = {}
+    for e in entries:
+        k = e["key"]
+        if k not in best:
+            best[k] = e
+        else:
+            p = best[k]
+            ps = (1 if p["word"].islower() else 0, len(p["zh"]) > 0, len(p["phon"]) > 0, len(p["tag"]))
+            cs = (1 if e["word"].islower() else 0, len(e["zh"]) > 0, len(e["phon"]) > 0, len(e["tag"]))
+            if cs > ps:
+                best[k] = e
+    return sorted(best.values(), key=lambda x: x["key"])
+
+
+def extract_zh_terms(zh: str, max_terms: int = 2) -> list[str]:
+    """Extract 1-2 clean short Chinese head-meanings for Pinyin reverse lookup."""
+    terms = []
+    seen = set()
+    # Strip POS prefixes, bracket tags like [计], parentheses
+    cleaned = re.sub(r"\[[^\]]*\]|（[^）]*）|\([^)]*\)|<[^>]*>", "", zh)
+    cleaned = re.sub(r"\b[a-z/]{1,6}\.", "", cleaned)
+    parts = re.split(r"[\n,;；，、。/]+", cleaned)
+    for part in parts:
+        # Keep CJK characters only
+        han = "".join(ch for ch in part if "\u4e00" <= ch <= "\u9fff")
+        if 1 <= len(han) <= 4 and han not in seen:
+            seen.add(han)
+            terms.append(han)
+            if len(terms) >= max_terms:
+                break
+    return terms
+
+
+def build_pinyin_index(entries: list[dict], max_terms_per_word: int = 2) -> list[tuple[str, int, str]]:
+    """Returns sorted list of (pinyin_ascii, word_idx, zh_term)."""
+    pairs = []
+    py_cache: dict[str, str] = {}
+    for idx, e in enumerate(entries):
+        if not e["zh"]:
+            continue
+        for term in extract_zh_terms(e["zh"], max_terms=max_terms_per_word):
+            py = py_cache.get(term)
+            if py is None:
+                py = "".join(lazy_pinyin(term)).lower()
+                py = re.sub(r"[^a-z]", "", py)
+                py_cache[term] = py
+            if 1 <= len(py) <= 24:
+                pairs.append((py, idx, term))
+    pairs.sort(key=lambda x: (x[0], x[1]))
+    return pairs
+
+
+def collect_extra_codepoints(entries: list[dict], py_pairs: list[tuple[str, int, str]]) -> list[int]:
+    cps: set[int] = set()
+    ui_chars = (
+        "★☆·—…“”‘’（）【】《》，。；：？！、～／－＋×÷→←↑↓✓✗"
+        "英汉词典拼音搜索历史收藏随机测试显示隐藏返回清空跳转切换主题浅深核心外置"
+        "未找到匹配词条按查看详情无释义空"
+        "单词释义音标标签共条第页全部仅取消删除上词下个入"
+        "选择首字母快速方向键暂无查询记录已加入收藏夹满英拼"
+        "ˈˌːæɑɒɔəɜɪʊʌθðʃʒŋɾɫʔ"
+    )
+    for ch in ui_chars:
+        cp = ord(ch)
+        if 0x80 <= cp <= 0xFFFF:
+            cps.add(cp)
+    for e in entries:
+        for field in ("phon", "zh", "en", "tag"):
+            for ch in e[field]:
+                cp = ord(ch)
+                if 0x80 <= cp <= 0xFFFF:
+                    cps.add(cp)
+    for _, _, term in py_pairs:
+        for ch in term:
+            cp = ord(ch)
+            if 0x80 <= cp <= 0xFFFF:
+                cps.add(cp)
+    return sorted(cps)
+
+
+def pack_entry(e: dict) -> bytes:
+    return (
+        e["word"].encode("utf-8") + b"\x00"
+        + e["phon"].encode("utf-8") + b"\x00"
+        + e["zh"].encode("utf-8") + b"\x00"
+        + e["en"].encode("utf-8") + b"\x00"
+        + e["tag"].encode("utf-8") + b"\x00"
+    )
+
+
+def pad_key(s: str) -> bytes:
+    b = s.lower().encode("ascii", "ignore")[: KEY_PREFIX_LEN - 1]
+    return b + b"\x00" * (KEY_PREFIX_LEN - len(b))
+
+
+def build_dict_blocks(entries: list[dict]):
+    keys = []
+    descs = []  # (off_in_blob, comp_len, raw_len)
+    blob = bytearray()
+    max_raw = 0
+    for start in range(0, len(entries), DICT_BLOCK_SIZE):
+        chunk = entries[start : start + DICT_BLOCK_SIZE]
+        keys.append(pad_key(chunk[0]["key"]))
+        raw = b"".join(pack_entry(e) for e in chunk)
+        max_raw = max(max_raw, len(raw))
+        payload, clen, rlen = pack_block(raw)
+        descs.append((len(blob), clen, rlen))
+        blob.extend(payload)
+    assert max_raw <= 12288, f"Block raw size {max_raw} exceeds 12KB buffer!"
+    return keys, descs, bytes(blob), max_raw
+
+
+def build_py_blocks(pairs: list[tuple[str, int, str]]):
+    keys = []
+    descs = []
+    blob = bytearray()
+    max_raw = 0
+    for start in range(0, len(pairs), PY_BLOCK_SIZE):
+        chunk = pairs[start : start + PY_BLOCK_SIZE]
+        keys.append(pad_key(chunk[0][0]))
+        raw = bytearray()
+        for py, widx, term in chunk:
+            raw.extend(struct.pack(">I", widx))
+            raw.extend(py.encode("ascii") + b"\x00")
+            raw.extend(term.encode("utf-8") + b"\x00")
+        raw_b = bytes(raw)
+        max_raw = max(max_raw, len(raw_b))
+        payload, clen, rlen = pack_block(raw_b)
+        descs.append((len(blob), clen, rlen))
+        blob.extend(payload)
+    assert max_raw <= 4096, f"Pinyin block raw size {max_raw} exceeds 4KB buffer!"
+    return keys, descs, bytes(blob), max_raw
+
+
+def build_glyph_blocks(bmps: list[bytes]):
+    descs = []
+    blob = bytearray()
+    for start in range(0, len(bmps), GLYPH_BLOCK_SIZE):
+        raw = b"".join(bmps[start : start + GLYPH_BLOCK_SIZE])
+        payload, clen, rlen = pack_block(raw)
+        descs.append((len(blob), clen, rlen))
+        blob.extend(payload)
+    return descs, bytes(blob)
+
+
+# ---------------------------------------------------------------------------
+# C source writers
+# ---------------------------------------------------------------------------
+def _c_hex_array(lines: list[str], name: str, data: bytes, per_line: int = 20):
+    lines.append(f"const uint8_t {name}[] = {{")
+    for i in range(0, len(data), per_line):
+        lines.append("    " + ", ".join(f"0x{b:02X}" for b in data[i : i + per_line]) + ",")
+    lines.append("};")
+    lines.append("")
+
+
+def _c_keys_array(lines: list[str], name: str, keys: list[bytes]):
+    lines.append(f"const char {name}[][KEY_PREFIX_LEN] = {{")
+    for k in keys:
+        s = k.split(b"\x00", 1)[0].decode("ascii", "ignore")
+        lines.append(f'    "{s}",')
+    lines.append("};")
+    lines.append("")
+
+
+def _c_descs_array(lines: list[str], name: str, descs: list[tuple[int, int, int]]):
+    lines.append(f"const BlockDesc {name}[] = {{")
+    for i in range(0, len(descs), 4):
+        chunk = ", ".join(f"{{{o}u,{c}u,{r}u}}" for o, c, r in descs[i : i + 4])
+        lines.append(f"    {chunk},")
+    lines.append("};")
+    lines.append("")
+
+
+def write_font_c(head_meta, head_blob, body_meta, body_blob, cps, g_descs, g_blob, out_path: Path):
+    lines = [
+        "#include <stdint.h>",
+        '#include "font_cjk.h"',
+        "",
+        "const PropGlyphMeta g_font_head_meta[95] = {",
+    ]
+    for w, s, off in head_meta:
+        lines.append(f"    {{{w}u, {s}u, {off}u}},")
+    lines.extend(["};", ""])
+    _c_hex_array(lines, "g_font_head_data", head_blob)
+
+    lines.append("const PropGlyphMeta g_font_body_meta[95] = {")
+    for w, s, off in body_meta:
+        lines.append(f"    {{{w}u, {s}u, {off}u}},")
+    lines.extend(["};", ""])
+    _c_hex_array(lines, "g_font_body_data", body_blob)
+
+    lines.append(f"const uint32_t g_font_extra_count = {len(cps)}u;")
+    lines.append(f"const uint32_t g_font_extra_blk_count = {len(g_descs)}u;")
+    lines.append("const uint16_t g_font_extra_cps[] = {")
+    for i in range(0, len(cps), 12):
+        lines.append("    " + ", ".join(f"0x{cp:04X}" for cp in cps[i : i + 12]) + ",")
+    lines.extend(["};", ""])
+    _c_descs_array(lines, "g_font_extra_blocks", g_descs)
+    _c_hex_array(lines, "g_font_extra_blob", g_blob)
+    out_path.write_text("\n".join(lines), encoding="utf-8")
+    raw_cjk = len(cps) * 56
+    print(
+        f"Wrote {out_path.name}: head22={len(head_blob):,}B, body14={len(body_blob):,}B, "
+        f"cjk14={len(cps)} glyphs ({len(g_blob):,}B compressed vs {raw_cjk:,}B raw, "
+        f"{raw_cjk/max(1,len(g_blob)):.2f}x)"
+    )
+
+
+def write_builtin_c(entries, d_keys, d_descs, d_blob, py_pairs, p_keys, p_descs, p_blob, out_path: Path):
+    lines = [
+        "#include <stdint.h>",
+        '#include "dict_data.h"',
+        "",
+        f"const uint32_t g_core_word_count = {len(entries)}u;",
+        f"const uint32_t g_core_block_count = {len(d_descs)}u;",
+        "",
+    ]
+    _c_keys_array(lines, "g_core_block_keys", d_keys)
+    _c_descs_array(lines, "g_core_blocks", d_descs)
+    _c_hex_array(lines, "g_core_blob", d_blob)
+
+    lines.append(f"const uint32_t g_core_py_count = {len(py_pairs)}u;")
+    lines.append(f"const uint32_t g_core_py_block_count = {len(p_descs)}u;")
+    lines.append("")
+    _c_keys_array(lines, "g_core_py_keys", p_keys)
+    _c_descs_array(lines, "g_core_py_blocks", p_descs)
+    _c_hex_array(lines, "g_core_py_blob", p_blob)
+    out_path.write_text("\n".join(lines), encoding="utf-8")
+    raw_d = sum(r for _, _, r in d_descs)
+    raw_p = sum(r for _, _, r in p_descs)
+    print(
+        f"Wrote {out_path.name}: {len(entries)} words ({len(d_blob):,}B comp vs {raw_d:,}B raw, {raw_d/max(1,len(d_blob)):.2f}x), "
+        f"{len(py_pairs)} pinyin ({len(p_blob):,}B comp vs {raw_p:,}B raw, {raw_p/max(1,len(p_blob)):.2f}x)"
+    )
+
+
+def write_ext_dict_v2(entries, cps, py_pairs, d_keys, d_descs, d_blob, g_descs, g_blob, p_keys, p_descs, p_blob, out_path: Path):
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    header_size = 64
+
+    pos = header_size
+    dict_tbl_off = pos
+    pos += len(d_descs) * 8
+    dict_keys_off = pos
+    pos += len(d_keys) * KEY_PREFIX_LEN
+    dict_blob_off = pos
+    pos += len(d_blob)
+    while pos % 4 != 0:
+        pos += 1
+
+    glyph_cp_off = pos
+    pos += len(cps) * 2
+    while pos % 4 != 0:
+        pos += 1
+    glyph_tbl_off = pos
+    pos += len(g_descs) * 8
+    glyph_blob_off = pos
+    pos += len(g_blob)
+    while pos % 4 != 0:
+        pos += 1
+
+    py_keys_off = pos
+    pos += len(p_keys) * KEY_PREFIX_LEN
+    py_tbl_off = pos
+    pos += len(p_descs) * 8
+    py_blob_off = pos
+    pos += len(p_blob)
+
+    header = struct.pack(
+        ">4sIIIIIIIIIIIIIII",
+        EXT_MAGIC,
+        EXT_VERSION,
+        len(entries),
+        DICT_BLOCK_SIZE,
+        len(d_descs),
+        dict_tbl_off,
+        dict_keys_off,
+        len(cps),
+        GLYPH_BLOCK_SIZE,
+        len(g_descs),
+        glyph_cp_off,
+        glyph_tbl_off,
+        len(py_pairs),
+        len(p_descs),
+        py_keys_off,
+        py_tbl_off,
+    )
+    assert len(header) == header_size
+
+    with open(out_path, "wb") as f:
+        f.write(header)
+        for o, c, r in d_descs:
+            f.write(struct.pack(">IHH", dict_blob_off + o, c, r))
+        for k in d_keys:
+            f.write(k)
+        f.write(d_blob)
+        while f.tell() < glyph_cp_off:
+            f.write(b"\x00")
+        for cp in cps:
+            f.write(struct.pack(">H", cp))
+        while f.tell() < glyph_tbl_off:
+            f.write(b"\x00")
+        for o, c, r in g_descs:
+            f.write(struct.pack(">IHH", glyph_blob_off + o, c, r))
+        f.write(g_blob)
+        while f.tell() < py_keys_off:
+            f.write(b"\x00")
+        for k in p_keys:
+            f.write(k)
+        for o, c, r in p_descs:
+            f.write(struct.pack(">IHH", py_blob_off + o, c, r))
+        f.write(p_blob)
+
+    sz = out_path.stat().st_size
+    raw_d = sum(r for _, _, r in d_descs)
+    raw_g = sum(r for _, _, r in g_descs)
+    raw_p = sum(r for _, _, r in p_descs)
+    print(
+        f"Wrote {out_path}: {sz:,}B ({sz/1024/1024:.2f} MB) | "
+        f"dict={len(d_blob):,}B/{raw_d:,}B ({raw_d/max(1,len(d_blob)):.2f}x) | "
+        f"font={len(g_blob):,}B/{raw_g:,}B ({raw_g/max(1,len(g_blob)):.2f}x) | "
+        f"py={len(p_blob):,}B/{raw_p:,}B ({raw_p/max(1,len(p_blob)):.2f}x)"
+    )
+
+
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--csv", required=True, help="Path to ecdict.csv")
+    parser.add_argument("--csv", required=True)
     parser.add_argument("--project", default=str(Path(__file__).resolve().parent.parent))
     parser.add_argument("--no-ext", action="store_true")
-    parser.add_argument("--max-core", type=int, default=0, help="0 = keep all core words (A-Z)")
-    parser.add_argument("--ext-limit", type=int, default=0, help="0 = default filter; >0 = top N ranked words with zh")
-    parser.add_argument("--ext-no-en", action="store_true", help="Omit English definitions in DICT.DAT to fit more words")
+    parser.add_argument("--ext-limit", type=int, default=30000)
     args = parser.parse_args()
 
     proj = Path(args.project)
     core_raw = []
-    ext_raw = []
     ext_ranked: dict[str, tuple[tuple, dict]] = {}
 
     with open(args.csv, encoding="utf-8", newline="") as f:
-        r = csv.DictReader(f)
-        for row in r:
+        for row in csv.DictReader(f):
             if is_core_word(row):
-                e = normalize_row(row, keep_en=False)  # keep built-in ultra-compact under 1 MB ROM
+                e = normalize_row(row, keep_en=False)
                 if e:
                     core_raw.append(e)
-            if not args.no_ext:
-                if args.ext_limit > 0:
-                    e2 = normalize_row(row, keep_en=not args.ext_no_en)
-                    if e2 and e2["zh"]:
-                        rk = ext_rank(row)
-                        k = e2["key"]
-                        if k not in ext_ranked or rk < ext_ranked[k][0]:
-                            ext_ranked[k] = (rk, e2)
-                elif is_ext_word(row):
-                    e2 = normalize_row(row, keep_en=not args.ext_no_en)
-                    if e2:
-                        ext_raw.append(e2)
+            if not args.no_ext and args.ext_limit > 0:
+                e2 = normalize_row(row, keep_en=True)
+                if e2 and e2["zh"]:
+                    rk = ext_rank(row)
+                    k = e2["key"]
+                    if k not in ext_ranked or rk < ext_ranked[k][0]:
+                        ext_ranked[k] = (rk, e2)
 
     core_entries = dedup_and_sort(core_raw)
-    if args.max_core > 0 and len(core_entries) > args.max_core:
-        # Rank by tag richness (ox > zk > gk) while keeping full A-Z coverage
-        def core_rank(e: dict) -> tuple:
-            ts = set(e["tag"].split())
-            return (
-                1 if "ox" in ts else 0,
-                1 if "zk" in ts else 0,
-                1 if "gk" in ts else 0,
-                1 if e["phon"] else 0,
-                -len(e["word"]),
-            )
-        core_entries.sort(key=core_rank, reverse=True)
-        core_entries = sorted(core_entries[: args.max_core], key=lambda x: x["key"])
-    print(f"Selected CORE entries: {len(core_entries)} (first={core_entries[0]['word']}, last={core_entries[-1]['word']})")
+    print(f"CORE: {len(core_entries)} words ({core_entries[0]['word']}..{core_entries[-1]['word']})")
 
-    cjk_font = find_cjk_font()
-    ipa_font = find_ipa_font()
-    ascii_font = find_ascii_font()
-    print(f"Fonts: CJK={cjk_font}, IPA={ipa_font}, ASCII={ascii_font}")
+    cjk_font = "C:/Windows/Fonts/msyh.ttc"
+    ipa_font = "C:/Windows/Fonts/segoeui.ttf"
+    head_font = "C:/Windows/Fonts/segoeuib.ttf"
+    body_font = "C:/Windows/Fonts/segoeui.ttf"
 
-    ascii_glyphs = render_ascii_6x12(ascii_font)
-    core_cps = collect_extra_codepoints(core_entries)
-    core_bmps = render_extra_12x12(core_cps, cjk_font, ipa_font)
+    head_meta, head_blob = render_prop_ascii(head_font, 20, 22, 17)
+    body_meta, body_blob = render_prop_ascii(body_font, 13, 14, 11)
 
-    write_core_csv(core_entries, proj / "data" / "core_words.csv")
-    write_builtin_c(core_entries, proj / "src" / "dict_builtin.c")
-    write_font_c(ascii_glyphs, core_cps, core_bmps, proj / "src" / "font_cjk.c")
+    core_py = build_pinyin_index(core_entries, max_terms_per_word=2)
+    core_cps = collect_extra_codepoints(core_entries, core_py)
+    core_bmps = render_cjk_14_aa(core_cps, cjk_font, ipa_font)
+
+    cd_keys, cd_descs, cd_blob, cd_max = build_dict_blocks(core_entries)
+    cp_keys, cp_descs, cp_blob, cp_max = build_py_blocks(core_py)
+    cg_descs, cg_blob = build_glyph_blocks(core_bmps)
+    print(f"Max CORE raw block sizes: dict={cd_max}B, py={cp_max}B")
+
+    write_font_c(head_meta, head_blob, body_meta, body_blob, core_cps, cg_descs, cg_blob, proj / "src" / "font_cjk.c")
+    write_builtin_c(core_entries, cd_keys, cd_descs, cd_blob, core_py, cp_keys, cp_descs, cp_blob, proj / "src" / "dict_builtin.c")
 
     if not args.no_ext:
-        if args.ext_limit > 0:
-            top = [x[1] for x in sorted(ext_ranked.values(), key=lambda x: x[0])[: args.ext_limit]]
-            ext_entries = sorted(top, key=lambda x: x["key"])
-        else:
-            ext_entries = dedup_and_sort(ext_raw)
-        print(f"Selected EXT entries: {len(ext_entries)} (first={ext_entries[0]['word']}, last={ext_entries[-1]['word']})")
-        ext_cps = collect_extra_codepoints(ext_entries)
-        ext_bmps = render_extra_12x12(ext_cps, cjk_font, ipa_font)
-        write_ext_dict(ext_entries, ext_cps, ext_bmps, proj / "dict" / "DICT.DAT")
+        top = [x[1] for x in sorted(ext_ranked.values(), key=lambda x: x[0])[: args.ext_limit]]
+        ext_entries = sorted(top, key=lambda x: x["key"])
+        print(f"EXT: {len(ext_entries)} words ({ext_entries[0]['word']}..{ext_entries[-1]['word']})")
+        ext_py = build_pinyin_index(ext_entries, max_terms_per_word=2)
+        ext_cps = collect_extra_codepoints(ext_entries, ext_py)
+        ext_bmps = render_cjk_14_aa(ext_cps, cjk_font, ipa_font)
+
+        ed_keys, ed_descs, ed_blob, ed_max = build_dict_blocks(ext_entries)
+        ep_keys, ep_descs, ep_blob, ep_max = build_py_blocks(ext_py)
+        eg_descs, eg_blob = build_glyph_blocks(ext_bmps)
+        print(f"Max EXT raw block sizes: dict={ed_max}B, py={ep_max}B")
+
+        write_ext_dict_v2(
+            ext_entries, ext_cps, ext_py,
+            ed_keys, ed_descs, ed_blob,
+            eg_descs, eg_blob,
+            ep_keys, ep_descs, ep_blob,
+            proj / "dict" / "DICT.DAT",
+        )
 
 
 if __name__ == "__main__":

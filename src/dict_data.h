@@ -3,36 +3,43 @@
 
 #include <stdint.h>
 
-/*
- * Built-in dictionary data layout (stored in flash .rodata, big-endian SH4a).
- *
- * Each entry packs:
- *   word\0phonetic\0translation\0definition\0tag\0
- * sequentially into dict_blob[], indexed by dict_offsets[i].
- * Using a compact single offset table keeps flash overhead at just 4 bytes/word.
- */
-extern const uint32_t g_builtin_word_count;
-extern const uint32_t g_builtin_offsets[];
-extern const uint8_t  g_builtin_blob[];
+#define DICT_BLOCK_SIZE   24
+#define GLYPH_BLOCK_SIZE  32
+#define PY_BLOCK_SIZE     32
+#define KEY_PREFIX_LEN    16
 
 /*
- * External dictionary pack format: \\fls0\DICT.DAT  ("CGDC" v1, ALL ints big-endian)
- *
- * Header (32 bytes):
- *   0x00: magic[4]       = "CGDC"
- *   0x04: version        = 1 (uint32 BE)
- *   0x08: word_count     (uint32 BE)
- *   0x0C: glyph_count    (uint32 BE, 0 if pure ASCII)
- *   0x10: index_offset   (uint32 BE, table of word_count * uint32 BE offsets)
- *   0x14: data_offset    (uint32 BE, packed word\0phon\0zh\0en\0tag\0 strings)
- *   0x18: glyph_cp_off   (uint32 BE, sorted uint16 BE Unicode codepoints)
- *   0x1C: glyph_bmp_off  (uint32 BE, glyph_count * 24 bytes, 12x12 1-bit MSB-first)
+ * Block descriptor (8 bytes, big-endian in DICT.DAT):
+ *   off:      offset from start of section blob (built-in) or start of file (DICT.DAT)
+ *   comp_len: compressed length in bytes; 0 means stored uncompressed (size = raw_len)
+ *   raw_len:  decompressed length in bytes
  */
+typedef struct {
+    uint32_t off;
+    uint16_t comp_len;
+    uint16_t raw_len;
+} BlockDesc;
+
+/* Built-in CORE dictionary (compressed in flash .rodata) */
+extern const uint32_t  g_core_word_count;
+extern const uint32_t  g_core_block_count;
+extern const char      g_core_block_keys[][KEY_PREFIX_LEN];
+extern const BlockDesc g_core_blocks[];
+extern const uint8_t   g_core_blob[];
+
+/* Built-in CORE pinyin reverse index (compressed in flash .rodata) */
+extern const uint32_t  g_core_py_count;
+extern const uint32_t  g_core_py_block_count;
+extern const char      g_core_py_keys[][KEY_PREFIX_LEN];
+extern const BlockDesc g_core_py_blocks[];
+extern const uint8_t   g_core_py_blob[];
+
+/* External DICT.DAT v2 header constants (ALL integers big-endian, 64-byte header) */
 #define EXT_DICT_MAGIC_0 'C'
 #define EXT_DICT_MAGIC_1 'G'
 #define EXT_DICT_MAGIC_2 'D'
 #define EXT_DICT_MAGIC_3 'C'
-#define EXT_DICT_VERSION 1
+#define EXT_DICT_VERSION 2
 
 #define DICT_MAX_WORD 40
 #define DICT_MAX_PHON 64
@@ -48,17 +55,28 @@ typedef struct {
     char tag[DICT_MAX_TAG];
 } DictEntry;
 
-/* Unified dictionary interface (switches smoothly between CORE and EXT). */
+typedef struct {
+    uint32_t word_idx;
+    char     pinyin[28];
+    char     zh_term[36];
+} PinyinHit;
+
+/* Unified dictionary interface */
 int      dict_init(void);
 void     dict_close(void);
 int      dict_using_ext(void);
+int      dict_ext_available(void);
+int      dict_toggle_source(void);
 uint32_t dict_count(void);
 int      dict_get_word(uint32_t idx, char *out, int out_sz);
 int      dict_get_entry(uint32_t idx, DictEntry *out);
 int      dict_get_preview(uint32_t idx, char *word_out, int w_sz, char *zh_out, int z_sz);
 uint32_t dict_lower_bound(const char *prefix);
 int      dict_find_exact(const char *word, uint32_t *out_idx);
-int      dict_toggle_source(void);
-int      dict_ext_available(void);
+
+/* Unified Pinyin reverse lookup interface */
+uint32_t dict_py_count(void);
+uint32_t dict_py_lower_bound(const char *prefix);
+int      dict_py_get(uint32_t py_idx, PinyinHit *out);
 
 #endif /* DICT_DATA_H */

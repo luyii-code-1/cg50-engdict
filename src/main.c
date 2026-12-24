@@ -9,10 +9,10 @@
 
 #define MCS_DIR  "ENGDICT"
 #define MCS_ITEM "MARKS"
+#define BM_STORE_MAGIC 0x45444D4Bu /* "EDMK" */
 
 static AppState g_state;
 
-/* Persistent bookmark format in Casio MCS Main Memory (4-byte aligned size) */
 typedef struct {
     uint32_t magic;
     uint32_t count;
@@ -20,11 +20,14 @@ typedef struct {
 } BookmarkStore;
 
 static BookmarkStore g_bm_store;
-#define BM_STORE_MAGIC 0x45444D4Bu /* "EDMK" */
+
+static uint32_t active_search_count(const AppState *st) {
+    return (st->search_mode == SEARCH_PY) ? dict_py_count() : dict_count();
+}
 
 static void bookmarks_load(AppState *st) {
     int dlen = 0;
-    unsigned char dir[]  = MCS_DIR;
+    unsigned char dir[] = MCS_DIR;
     unsigned char item[] = MCS_ITEM;
     st->bm_count = 0;
     if (MCSGetDlen2(dir, item, &dlen) == 0 && dlen == (int)sizeof(BookmarkStore)) {
@@ -38,7 +41,7 @@ static void bookmarks_load(AppState *st) {
 }
 
 static void bookmarks_save(const AppState *st) {
-    unsigned char dir[]  = MCS_DIR;
+    unsigned char dir[] = MCS_DIR;
     unsigned char item[] = MCS_ITEM;
     MCS_CreateDirectory(dir);
     g_bm_store.magic = BM_STORE_MAGIC;
@@ -66,7 +69,7 @@ static void toggle_bookmark(AppState *st, const char *word) {
         st->bookmarks[st->bm_count][DICT_MAX_WORD - 1] = '\0';
         st->bm_count++;
         bookmarks_save(st);
-        strcpy(st->status_msg, "已加入收藏 ★");
+        strcpy(st->status_msg, "已加入收藏");
     } else {
         strcpy(st->status_msg, "收藏夹已满");
     }
@@ -76,28 +79,22 @@ static void push_history(AppState *st, const char *word) {
     if (!word || !word[0]) return;
     for (int i = 0; i < st->hist_count; i++) {
         if (strcmp(st->history[i], word) == 0) {
-            /* Move to front */
             char tmp[DICT_MAX_WORD];
             memcpy(tmp, st->history[i], DICT_MAX_WORD);
-            for (int j = i; j > 0; j--) {
-                memcpy(st->history[j], st->history[j - 1], DICT_MAX_WORD);
-            }
+            for (int j = i; j > 0; j--) memcpy(st->history[j], st->history[j - 1], DICT_MAX_WORD);
             memcpy(st->history[0], tmp, DICT_MAX_WORD);
             return;
         }
     }
     int limit = st->hist_count < MAX_HISTORY ? st->hist_count : MAX_HISTORY - 1;
-    for (int j = limit; j > 0; j--) {
-        memcpy(st->history[j], st->history[j - 1], DICT_MAX_WORD);
-    }
+    for (int j = limit; j > 0; j--) memcpy(st->history[j], st->history[j - 1], DICT_MAX_WORD);
     strncpy(st->history[0], word, DICT_MAX_WORD - 1);
     st->history[0][DICT_MAX_WORD - 1] = '\0';
     if (st->hist_count < MAX_HISTORY) st->hist_count++;
 }
 
 static uint32_t rng_next(AppState *st) {
-    uint32_t x = st->quiz_rng;
-    if (x == 0) x = 0x12345678u;
+    uint32_t x = st->quiz_rng ? st->quiz_rng : 0x12345678u;
     x ^= x << 13;
     x ^= x >> 17;
     x ^= x << 5;
@@ -106,28 +103,23 @@ static uint32_t rng_next(AppState *st) {
 }
 
 static void ensure_list_scroll(uint32_t sel, uint32_t *scroll_top, uint32_t total, uint32_t vis) {
-    if (sel < *scroll_top) {
-        *scroll_top = sel;
-    } else if (sel >= *scroll_top + vis) {
-        *scroll_top = sel - vis + 1;
-    }
-    if (total > vis && *scroll_top > total - vis) {
-        *scroll_top = total - vis;
-    }
+    if (sel < *scroll_top) *scroll_top = sel;
+    else if (sel >= *scroll_top + vis) *scroll_top = sel - vis + 1;
+    if (total > vis && *scroll_top > total - vis) *scroll_top = total - vis;
     if (total <= vis) *scroll_top = 0;
 }
 
 static void refresh_search(AppState *st) {
-    uint32_t total = dict_count();
+    uint32_t total = active_search_count(st);
     if (total == 0) {
-        st->match_start = 0;
         st->sel_idx = 0;
         st->scroll_top = 0;
         return;
     }
-    uint32_t idx = dict_lower_bound(st->query);
+    uint32_t idx = (st->search_mode == SEARCH_PY)
+                       ? dict_py_lower_bound(st->query)
+                       : dict_lower_bound(st->query);
     if (idx >= total) idx = total - 1;
-    st->match_start = idx;
     st->sel_idx = idx;
     st->scroll_top = idx;
     if (total > LIST_ROWS && st->scroll_top > total - LIST_ROWS) {
@@ -149,7 +141,6 @@ static void open_detail(AppState *st, uint32_t idx, AppView from_view) {
 static void pick_quiz_word(AppState *st) {
     st->quiz_revealed = 0;
     memset(&st->quiz_entry, 0, sizeof(st->quiz_entry));
-
     if (st->quiz_starred_only) {
         if (st->bm_count <= 0) return;
         int bi = (int)(rng_next(st) % (uint32_t)st->bm_count);
@@ -160,7 +151,6 @@ static void pick_quiz_word(AppState *st) {
         }
         return;
     }
-
     uint32_t total = dict_count();
     if (total == 0) return;
     uint32_t idx = rng_next(st) % total;
@@ -169,11 +159,7 @@ static void pick_quiz_word(AppState *st) {
 }
 
 static void apply_alpha_mode(const AppState *st) {
-    if (st->view == VIEW_SEARCH && st->alpha_lock) {
-        SetSetupSetting((unsigned int)0x14, 0x88); /* lowercase alpha lock */
-    } else {
-        SetSetupSetting((unsigned int)0x14, 0x00);
-    }
+    SetSetupSetting((unsigned int)0x14, (st->view == VIEW_SEARCH && st->alpha_lock) ? 0x88 : 0x00);
 }
 
 static void quit_handler(void) {
@@ -191,7 +177,7 @@ static int key_to_search_char(int key) {
 }
 
 static void handle_search_key(AppState *st, int key) {
-    uint32_t total = dict_count();
+    uint32_t total = active_search_count(st);
     int ch = key_to_search_char(key);
     if (ch) {
         if (st->query_len < MAX_QUERY) {
@@ -210,7 +196,13 @@ static void handle_search_key(AppState *st, int key) {
             }
             break;
         case KEY_CTRL_AC:
+            st->query_len = 0;
+            st->query[0] = '\0';
+            refresh_search(st);
+            break;
         case KEY_CTRL_F1:
+            /* Toggle English <-> Pinyin search mode */
+            st->search_mode = (st->search_mode == SEARCH_EN) ? SEARCH_PY : SEARCH_EN;
             st->query_len = 0;
             st->query[0] = '\0';
             refresh_search(st);
@@ -242,12 +234,18 @@ static void handle_search_key(AppState *st, int key) {
             }
             break;
         case KEY_CTRL_EXE:
-            open_detail(st, st->sel_idx, VIEW_SEARCH);
+            if (st->search_mode == SEARCH_PY) {
+                PinyinHit hit;
+                if (dict_py_get(st->sel_idx, &hit)) {
+                    open_detail(st, hit.word_idx, VIEW_SEARCH);
+                }
+            } else {
+                open_detail(st, st->sel_idx, VIEW_SEARCH);
+            }
             break;
         case KEY_CTRL_F2:
-            if (st->query_len > 0) {
-                int c = st->query[0];
-                if (c >= 'a' && c <= 'z') st->az_sel = c - 'a';
+            if (st->query_len > 0 && st->query[0] >= 'a' && st->query[0] <= 'z') {
+                st->az_sel = st->query[0] - 'a';
             }
             st->view = VIEW_AZ_JUMP;
             break;
@@ -270,13 +268,11 @@ static void handle_search_key(AppState *st, int key) {
             st->view = VIEW_QUIZ;
             break;
         case KEY_CTRL_OPTN:
-            /* Toggle CORE <-> EXT dictionary when DICT.DAT is present */
             if (dict_toggle_source()) {
                 refresh_search(st);
             }
             break;
         case KEY_CTRL_SHIFT:
-            /* Toggle quick A-Z lock */
             st->alpha_lock = !st->alpha_lock;
             break;
     }
@@ -285,7 +281,6 @@ static void handle_search_key(AppState *st, int key) {
 static void handle_detail_key(AppState *st, int key) {
     uint32_t total = dict_count();
     st->status_msg[0] = '\0';
-
     switch (key) {
         case KEY_CTRL_UP:
             if (st->detail_scroll > 0) st->detail_scroll--;
@@ -296,23 +291,17 @@ static void handle_detail_key(AppState *st, int key) {
             break;
         case KEY_CTRL_LEFT:
         case KEY_CTRL_F1:
-            if (st->cur_idx > 0) {
-                open_detail(st, st->cur_idx - 1, st->prev_view);
-            }
+            if (st->cur_idx > 0) open_detail(st, st->cur_idx - 1, st->prev_view);
             break;
         case KEY_CTRL_RIGHT:
         case KEY_CTRL_F2:
-            if (total > 0 && st->cur_idx + 1 < total) {
-                open_detail(st, st->cur_idx + 1, st->prev_view);
-            }
+            if (total > 0 && st->cur_idx + 1 < total) open_detail(st, st->cur_idx + 1, st->prev_view);
             break;
         case KEY_CTRL_F3:
             toggle_bookmark(st, st->cur_entry.word);
             break;
         case KEY_CTRL_F4:
-            if (total > 0) {
-                open_detail(st, rng_next(st) % total, st->prev_view);
-            }
+            if (total > 0) open_detail(st, rng_next(st) % total, st->prev_view);
             break;
         case KEY_CTRL_F5:
             st->dark_mode = !st->dark_mode;
@@ -327,18 +316,10 @@ static void handle_detail_key(AppState *st, int key) {
 
 static void handle_az_key(AppState *st, int key) {
     switch (key) {
-        case KEY_CTRL_LEFT:
-            if (st->az_sel > 0) st->az_sel--;
-            break;
-        case KEY_CTRL_RIGHT:
-            if (st->az_sel < 25) st->az_sel++;
-            break;
-        case KEY_CTRL_UP:
-            if (st->az_sel >= 7) st->az_sel -= 7;
-            break;
-        case KEY_CTRL_DOWN:
-            if (st->az_sel + 7 < 26) st->az_sel += 7;
-            break;
+        case KEY_CTRL_LEFT:  if (st->az_sel > 0) st->az_sel--; break;
+        case KEY_CTRL_RIGHT: if (st->az_sel < 25) st->az_sel++; break;
+        case KEY_CTRL_UP:    if (st->az_sel >= 7) st->az_sel -= 7; break;
+        case KEY_CTRL_DOWN:  if (st->az_sel + 7 < 26) st->az_sel += 7; break;
         case KEY_CTRL_EXE:
         case KEY_CTRL_F1:
             st->query[0] = (char)('a' + st->az_sel);
@@ -347,9 +328,7 @@ static void handle_az_key(AppState *st, int key) {
             refresh_search(st);
             st->view = VIEW_SEARCH;
             break;
-        case KEY_CTRL_F5:
-            st->dark_mode = !st->dark_mode;
-            break;
+        case KEY_CTRL_F5: st->dark_mode = !st->dark_mode; break;
         case KEY_CTRL_F6:
         case KEY_CTRL_EXIT:
             st->view = VIEW_SEARCH;
@@ -363,7 +342,7 @@ static void handle_bookmarks_key(AppState *st, int key) {
             if (st->bm_sel > 0) {
                 st->bm_sel--;
                 uint32_t s = (uint32_t)st->bm_scroll;
-                ensure_list_scroll((uint32_t)st->bm_sel, &s, (uint32_t)st->bm_count, 9);
+                ensure_list_scroll((uint32_t)st->bm_sel, &s, (uint32_t)st->bm_count, LIST_ROWS);
                 st->bm_scroll = (int)s;
             }
             break;
@@ -371,7 +350,7 @@ static void handle_bookmarks_key(AppState *st, int key) {
             if (st->bm_sel + 1 < st->bm_count) {
                 st->bm_sel++;
                 uint32_t s = (uint32_t)st->bm_scroll;
-                ensure_list_scroll((uint32_t)st->bm_sel, &s, (uint32_t)st->bm_count, 9);
+                ensure_list_scroll((uint32_t)st->bm_sel, &s, (uint32_t)st->bm_count, LIST_ROWS);
                 st->bm_scroll = (int)s;
             }
             break;
@@ -379,9 +358,7 @@ static void handle_bookmarks_key(AppState *st, int key) {
         case KEY_CTRL_F1:
             if (st->bm_count > 0) {
                 uint32_t idx = 0;
-                if (dict_find_exact(st->bookmarks[st->bm_sel], &idx)) {
-                    open_detail(st, idx, VIEW_BOOKMARKS);
-                }
+                if (dict_find_exact(st->bookmarks[st->bm_sel], &idx)) open_detail(st, idx, VIEW_BOOKMARKS);
             }
             break;
         case KEY_CTRL_F2:
@@ -389,13 +366,11 @@ static void handle_bookmarks_key(AppState *st, int key) {
             if (st->bm_count > 0) {
                 toggle_bookmark(st, st->bookmarks[st->bm_sel]);
                 uint32_t s = (uint32_t)st->bm_scroll;
-                ensure_list_scroll((uint32_t)st->bm_sel, &s, (uint32_t)st->bm_count, 9);
+                ensure_list_scroll((uint32_t)st->bm_sel, &s, (uint32_t)st->bm_count, LIST_ROWS);
                 st->bm_scroll = (int)s;
             }
             break;
-        case KEY_CTRL_F5:
-            st->dark_mode = !st->dark_mode;
-            break;
+        case KEY_CTRL_F5: st->dark_mode = !st->dark_mode; break;
         case KEY_CTRL_F6:
         case KEY_CTRL_EXIT:
             st->view = VIEW_SEARCH;
@@ -409,7 +384,7 @@ static void handle_history_key(AppState *st, int key) {
             if (st->hist_sel > 0) {
                 st->hist_sel--;
                 uint32_t s = (uint32_t)st->hist_scroll;
-                ensure_list_scroll((uint32_t)st->hist_sel, &s, (uint32_t)st->hist_count, 9);
+                ensure_list_scroll((uint32_t)st->hist_sel, &s, (uint32_t)st->hist_count, LIST_ROWS);
                 st->hist_scroll = (int)s;
             }
             break;
@@ -417,7 +392,7 @@ static void handle_history_key(AppState *st, int key) {
             if (st->hist_sel + 1 < st->hist_count) {
                 st->hist_sel++;
                 uint32_t s = (uint32_t)st->hist_scroll;
-                ensure_list_scroll((uint32_t)st->hist_sel, &s, (uint32_t)st->hist_count, 9);
+                ensure_list_scroll((uint32_t)st->hist_sel, &s, (uint32_t)st->hist_count, LIST_ROWS);
                 st->hist_scroll = (int)s;
             }
             break;
@@ -425,9 +400,7 @@ static void handle_history_key(AppState *st, int key) {
         case KEY_CTRL_F1:
             if (st->hist_count > 0) {
                 uint32_t idx = 0;
-                if (dict_find_exact(st->history[st->hist_sel], &idx)) {
-                    open_detail(st, idx, VIEW_HISTORY);
-                }
+                if (dict_find_exact(st->history[st->hist_sel], &idx)) open_detail(st, idx, VIEW_HISTORY);
             }
             break;
         case KEY_CTRL_F2:
@@ -436,9 +409,7 @@ static void handle_history_key(AppState *st, int key) {
             st->hist_sel = 0;
             st->hist_scroll = 0;
             break;
-        case KEY_CTRL_F5:
-            st->dark_mode = !st->dark_mode;
-            break;
+        case KEY_CTRL_F5: st->dark_mode = !st->dark_mode; break;
         case KEY_CTRL_F6:
         case KEY_CTRL_EXIT:
             st->view = VIEW_SEARCH;
@@ -457,17 +428,13 @@ static void handle_quiz_key(AppState *st, int key) {
             pick_quiz_word(st);
             break;
         case KEY_CTRL_F3:
-            if (st->quiz_entry.word[0]) {
-                toggle_bookmark(st, st->quiz_entry.word);
-            }
+            if (st->quiz_entry.word[0]) toggle_bookmark(st, st->quiz_entry.word);
             break;
         case KEY_CTRL_F4:
             st->quiz_starred_only = !st->quiz_starred_only;
             pick_quiz_word(st);
             break;
-        case KEY_CTRL_F5:
-            st->dark_mode = !st->dark_mode;
-            break;
+        case KEY_CTRL_F5: st->dark_mode = !st->dark_mode; break;
         case KEY_CTRL_F6:
         case KEY_CTRL_EXIT:
             st->view = VIEW_SEARCH;
@@ -475,7 +442,7 @@ static void handle_quiz_key(AppState *st, int key) {
     }
 }
 
-void main(void) {
+int main(void) {
     Bdisp_EnableColor(1);
     EnableStatusArea(3);
     SetQuitHandler(quit_handler);
@@ -483,6 +450,7 @@ void main(void) {
     memset(&g_state, 0, sizeof(g_state));
     g_state.view = VIEW_SEARCH;
     g_state.prev_view = VIEW_SEARCH;
+    g_state.search_mode = SEARCH_EN;
     g_state.alpha_lock = 1;
     g_state.quiz_rng = (uint32_t)RTC_GetTicks() ^ 0xA5A55A5Au;
 
@@ -505,4 +473,5 @@ void main(void) {
             case VIEW_QUIZ:      handle_quiz_key(&g_state, key);      break;
         }
     }
+    return 0;
 }
