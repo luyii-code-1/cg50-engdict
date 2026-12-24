@@ -85,4 +85,5 @@ jobs:
           files: |
             ENGDICT.g3a
             dict/DICT.DAT
+          prerelease: ${{ contains(github.ref_name, '-') }}
           generate_release_notes: true
