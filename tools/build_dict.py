@@ -526,6 +526,7 @@ def _c_descs_array(lines: list[str], name: str, descs: list[tuple[int, int, int]
 def write_font_c(head_meta, head_blob, body_meta, body_blob, cps, g_descs, g_blob, out_path: Path):
     lines = [
         "#include <stdint.h>",
+        '#include "dict_data.h"',
         '#include "font_cjk.h"',
         "",
         "const PropGlyphMeta g_font_head_meta[95] = {",

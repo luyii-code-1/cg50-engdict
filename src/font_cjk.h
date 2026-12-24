@@ -2,6 +2,7 @@
 #define FONT_CJK_H
 
 #include <stdint.h>
+#include "dict_data.h"
 
 #define FONT_HEAD_H 22
 #define FONT_BODY_H 14
