@@ -438,17 +438,48 @@ def write_core_csv(entries: list[dict], out_path: Path):
     print(f"Wrote {out_path}: {len(entries)} rows ({out_path.stat().st_size:,} bytes)")
 
 
+def ext_rank(row: dict) -> tuple:
+    tags = set((row.get("tag") or "").split())
+    ox = 1 if row.get("oxford") == "1" else 0
+    exam_hits = len(tags & {"zk", "gk", "cet4", "cet6", "ky", "toefl", "ielts", "gre"})
+    exam = 1 if (ox or exam_hits > 0) else 0
+    try:
+        collins = int(row.get("collins") or 0)
+    except ValueError:
+        collins = 0
+    try:
+        frq = int(row.get("frq") or 0)
+    except ValueError:
+        frq = 0
+    try:
+        bnc = int(row.get("bnc") or 0)
+    except ValueError:
+        bnc = 0
+    return (
+        -exam,
+        -ox,
+        -exam_hits,
+        -collins,
+        frq if frq > 0 else 999999,
+        bnc if bnc > 0 else 999999,
+        len((row.get("word") or "").strip()),
+    )
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--csv", required=True, help="Path to ecdict.csv")
     parser.add_argument("--project", default=str(Path(__file__).resolve().parent.parent))
     parser.add_argument("--no-ext", action="store_true")
     parser.add_argument("--max-core", type=int, default=0, help="0 = keep all core words (A-Z)")
+    parser.add_argument("--ext-limit", type=int, default=0, help="0 = default filter; >0 = top N ranked words with zh")
+    parser.add_argument("--ext-no-en", action="store_true", help="Omit English definitions in DICT.DAT to fit more words")
     args = parser.parse_args()
 
     proj = Path(args.project)
     core_raw = []
     ext_raw = []
+    ext_ranked: dict[str, tuple[tuple, dict]] = {}
 
     with open(args.csv, encoding="utf-8", newline="") as f:
         r = csv.DictReader(f)
@@ -457,10 +488,18 @@ def main():
                 e = normalize_row(row, keep_en=False)  # keep built-in ultra-compact under 1 MB ROM
                 if e:
                     core_raw.append(e)
-            if not args.no_ext and is_ext_word(row):
-                e2 = normalize_row(row, keep_en=True)
-                if e2:
-                    ext_raw.append(e2)
+            if not args.no_ext:
+                if args.ext_limit > 0:
+                    e2 = normalize_row(row, keep_en=not args.ext_no_en)
+                    if e2 and e2["zh"]:
+                        rk = ext_rank(row)
+                        k = e2["key"]
+                        if k not in ext_ranked or rk < ext_ranked[k][0]:
+                            ext_ranked[k] = (rk, e2)
+                elif is_ext_word(row):
+                    e2 = normalize_row(row, keep_en=not args.ext_no_en)
+                    if e2:
+                        ext_raw.append(e2)
 
     core_entries = dedup_and_sort(core_raw)
     if args.max_core > 0 and len(core_entries) > args.max_core:
@@ -492,8 +531,12 @@ def main():
     write_font_c(ascii_glyphs, core_cps, core_bmps, proj / "src" / "font_cjk.c")
 
     if not args.no_ext:
-        ext_entries = dedup_and_sort(ext_raw)
-        print(f"Selected EXT entries: {len(ext_entries)}")
+        if args.ext_limit > 0:
+            top = [x[1] for x in sorted(ext_ranked.values(), key=lambda x: x[0])[: args.ext_limit]]
+            ext_entries = sorted(top, key=lambda x: x["key"])
+        else:
+            ext_entries = dedup_and_sort(ext_raw)
+        print(f"Selected EXT entries: {len(ext_entries)} (first={ext_entries[0]['word']}, last={ext_entries[-1]['word']})")
         ext_cps = collect_extra_codepoints(ext_entries)
         ext_bmps = render_extra_12x12(ext_cps, cjk_font, ipa_font)
         write_ext_dict(ext_entries, ext_cps, ext_bmps, proj / "dict" / "DICT.DAT")
