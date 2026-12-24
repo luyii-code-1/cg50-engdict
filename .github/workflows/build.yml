@@ -1,0 +1,88 @@
+name: Build ENGDICT.g3a (fx-CG50)
+
+on:
+  push:
+    branches: [ main, master ]
+    tags: [ 'v*' ]
+  pull_request:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+    env:
+      PRIZM_SDK_VERSION: v0.6
+      PRIZM_SDK_ASSET: PrizmSDK-win-0.6.7z
+      PRIZM_SDK_URL: https://github.com/Jonimoose/libfxcg/releases/download/v0.6/PrizmSDK-win-0.6.7z
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Cache PrizmSDK
+        id: cache-sdk
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/PrizmSDK
+          key: prizmsdk-${{ env.PRIZM_SDK_VERSION }}-win
+
+      - name: Download and extract PrizmSDK
+        if: steps.cache-sdk.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          $archive = Join-Path $env:RUNNER_TEMP $env:PRIZM_SDK_ASSET
+          $dest = Join-Path $env:RUNNER_TEMP "PrizmSDK"
+          Invoke-WebRequest -Uri $env:PRIZM_SDK_URL -OutFile $archive
+          New-Item -ItemType Directory -Force -Path $dest | Out-Null
+          7z x $archive "-o$dest" -y | Out-Null
+          # Handle archive containing either a single top-level folder or direct contents
+          $items = Get-ChildItem -Path $dest
+          if ($items.Count -eq 1 -and $items[0].PSIsContainer -and -not (Test-Path (Join-Path $dest "toolchain\prizm_rules"))) {
+            $inner = $items[0].FullName
+            Get-ChildItem -Path $inner -Force | Move-Item -Destination $dest -Force
+            Remove-Item -Path $inner -Recurse -Force
+          }
+          if (-not (Test-Path (Join-Path $dest "toolchain\prizm_rules"))) {
+            Write-Error "Unexpected PrizmSDK directory layout"
+            Get-ChildItem -Path $dest
+            exit 1
+          }
+          Write-Host "PrizmSDK ready at $dest"
+
+      - name: Build ENGDICT.g3a
+        shell: pwsh
+        run: |
+          $sdk = Join-Path $env:RUNNER_TEMP "PrizmSDK"
+          $env:FXCGSDK = $sdk.Replace('\', '/')
+          $env:PATH = "$sdk\bin;$env:PATH"
+          & "$sdk\bin\make.exe"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (-not (Test-Path "ENGDICT.g3a")) {
+            Write-Error "ENGDICT.g3a was not produced"
+            exit 1
+          }
+          $file = Get-Item "ENGDICT.g3a"
+          $bytes = [System.IO.File]::ReadAllBytes($file.FullName)
+          $magic = [System.Text.Encoding]::ASCII.GetString($bytes[0..7])
+          Write-Host ("Built ENGDICT.g3a: {0:N0} bytes ({1:N1} KB), header magic='{2}'" -f $file.Length, ($file.Length / 1024), $magic)
+
+      - name: Upload ENGDICT.g3a artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ENGDICT-fx-CG50
+          path: |
+            ENGDICT.g3a
+            dict/DICT.DAT
+          if-no-files-found: error
+
+      - name: Attach to GitHub Release (on tag push)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        permissions:
+          contents: write
+        with:
+          files: |
+            ENGDICT.g3a
+            dict/DICT.DAT
+          generate_release_notes: true
