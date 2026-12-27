@@ -1,7 +1,6 @@
 #include <fxcg/display.h>
 #include <fxcg/file.h>
 #include <fxcg/keyboard.h>
-#include <fxcg/rtc.h>
 #include <fxcg/system.h>
 #include <string.h>
 #include "dict_data.h"
@@ -22,7 +21,9 @@ typedef struct {
 static BookmarkStore g_bm_store;
 
 static uint32_t active_search_count(const AppState *st) {
-    return (st->search_mode == SEARCH_PY) ? dict_py_count() : dict_count();
+    if (st->search_mode == SEARCH_PY) return dict_py_count();
+    if (st->search_mode == SEARCH_PHRASE) return g_phrase_count;
+    return dict_count();
 }
 
 static void bookmarks_load(AppState *st) {
@@ -95,15 +96,6 @@ static void push_history(AppState *st, const char *word) {
     if (st->hist_count < MAX_HISTORY) st->hist_count++;
 }
 
-static uint32_t rng_next(AppState *st) {
-    uint32_t x = st->quiz_rng ? st->quiz_rng : 0x12345678u;
-    x ^= x << 13;
-    x ^= x >> 17;
-    x ^= x << 5;
-    st->quiz_rng = x;
-    return x;
-}
-
 static void ensure_list_scroll(uint32_t sel, uint32_t *scroll_top, uint32_t total, uint32_t vis) {
     if (sel < *scroll_top) *scroll_top = sel;
     else if (sel >= *scroll_top + vis) *scroll_top = sel - vis + 1;
@@ -123,14 +115,19 @@ static void refresh_search(AppState *st) {
         st->scroll_top = 0;
         return;
     }
-    uint32_t idx = (st->search_mode == SEARCH_PY)
-                       ? dict_py_lower_bound(st->query)
-                       : dict_lower_bound(st->query);
+
+    uint32_t idx = 0;
+    if (st->search_mode == SEARCH_PY) {
+        idx = dict_py_lower_bound(st->query);
+    } else if (st->search_mode == SEARCH_PHRASE) {
+        idx = phrase_lower_bound(st->query);
+    } else {
+        idx = dict_lower_bound(st->query);
+    }
     if (idx >= total) idx = total - 1;
     st->sel_idx = idx;
     st->scroll_top = idx;
 
-    /* Check word inflection / lemma in EN search mode */
     if (st->search_mode == SEARCH_EN && st->query_len >= 2) {
         char wbuf[DICT_MAX_WORD];
         int is_exact = 0;
@@ -141,7 +138,6 @@ static void refresh_search(AppState *st) {
             char tmpw[DICT_MAX_WORD];
             dict_get_preview(st->lemma.base_idx, tmpw, sizeof(tmpw),
                              st->lemma_zh, sizeof(st->lemma_zh));
-            /* Auto-focus the base form when exact inflected word is absent */
             st->lemma_focused = is_exact ? 0 : 1;
         }
     }
@@ -156,32 +152,31 @@ static void open_detail(AppState *st, uint32_t idx, AppView from_view) {
     if (idx >= dict_count()) return;
     st->prev_view = from_view;
     st->cur_idx = idx;
+    st->cur_is_phrase = 0;
     st->detail_scroll = 0;
     st->status_msg[0] = '\0';
     dict_get_entry(idx, &st->cur_entry);
+    st->detail_phrase_cnt = phrase_find_for_word(st->cur_entry.word, st->detail_phrases, MAX_DETAIL_PHR);
     ui_compute_detail_metrics(st);
     push_history(st, st->cur_entry.word);
     st->view = VIEW_DETAIL;
 }
 
-static void pick_quiz_word(AppState *st) {
-    st->quiz_revealed = 0;
-    memset(&st->quiz_entry, 0, sizeof(st->quiz_entry));
-    if (st->quiz_starred_only) {
-        if (st->bm_count <= 0) return;
-        int bi = (int)(rng_next(st) % (uint32_t)st->bm_count);
-        uint32_t idx = 0;
-        if (dict_find_exact(st->bookmarks[bi], &idx)) {
-            st->quiz_idx = idx;
-            dict_get_entry(idx, &st->quiz_entry);
-        }
-        return;
-    }
-    uint32_t total = dict_count();
-    if (total == 0) return;
-    uint32_t idx = rng_next(st) % total;
-    st->quiz_idx = idx;
-    dict_get_entry(idx, &st->quiz_entry);
+static void open_phrase_detail(AppState *st, uint32_t pidx, AppView from_view) {
+    PhraseEntry pe;
+    if (!phrase_get(pidx, &pe)) return;
+    st->prev_view = from_view;
+    st->cur_idx = pidx;
+    st->cur_is_phrase = 1;
+    st->detail_scroll = 0;
+    st->status_msg[0] = '\0';
+    memset(&st->cur_entry, 0, sizeof(st->cur_entry));
+    strncpy(st->cur_entry.word, pe.phrase, DICT_MAX_WORD - 1);
+    strncpy(st->cur_entry.zh, pe.zh, DICT_MAX_ZH - 1);
+    strcpy(st->cur_entry.tag, "phrase");
+    st->detail_phrase_cnt = 0;
+    ui_compute_detail_metrics(st);
+    st->view = VIEW_DETAIL;
 }
 
 static void apply_alpha_mode(const AppState *st) {
@@ -197,8 +192,16 @@ static void quit_handler(void) {
 static int key_to_search_char(int key) {
     if (key >= KEY_CHAR_A && key <= KEY_CHAR_Z) return key + 32;
     if (key >= KEY_CHAR_LOWER_A && key <= KEY_CHAR_LOWER_Z) return key;
+    if (key == KEY_CHAR_SPACE) return ' ';
     if (key == KEY_CHAR_MINUS || key == KEY_CHAR_PMINUS || key == KEY_ALPHA_MINUS) return '-';
     if (key == KEY_CHAR_DP) return '.';
+    return 0;
+}
+
+static int query_has_space(const AppState *st) {
+    for (int i = 0; i < st->query_len; i++) {
+        if (st->query[i] == ' ') return 1;
+    }
     return 0;
 }
 
@@ -215,9 +218,19 @@ static DirtyMode handle_search_key(AppState *st, int key, uint32_t *out_prev_sel
     int ch = key_to_search_char(key);
     if (ch) {
         if (st->query_len >= MAX_QUERY) return DIRTY_NONE;
+        /* Ignore leading spaces */
+        if (ch == ' ' && st->query_len == 0) return DIRTY_NONE;
         st->query[st->query_len++] = (char)ch;
         st->query[st->query_len] = '\0';
-        /* Instant feedback: echo typed letter in input box BEFORE searching flash! */
+
+        /* Auto-switch EN -> PHRASE as soon as user types a space! */
+        if (ch == ' ' && st->search_mode == SEARCH_EN) {
+            st->search_mode = SEARCH_PHRASE;
+            ui_invalidate_row_cache();
+            refresh_search(st);
+            return DIRTY_ALL;
+        }
+
         ui_render_dirty(st, DIRTY_INPUT, old_sel);
         refresh_search(st);
         return (st->scroll_top != old_top || st->sel_idx != old_sel ||
@@ -230,6 +243,7 @@ static DirtyMode handle_search_key(AppState *st, int key, uint32_t *out_prev_sel
         case KEY_CTRL_DEL:
             if (st->query_len == 0) return DIRTY_NONE;
             st->query[--st->query_len] = '\0';
+            /* Auto-switch back from PHRASE -> EN only when no space remains? Keep manual F2 sticky if entered via F2 */
             ui_render_dirty(st, DIRTY_INPUT, old_sel);
             refresh_search(st);
             return (st->scroll_top != old_top || st->sel_idx != old_sel ||
@@ -244,9 +258,22 @@ static DirtyMode handle_search_key(AppState *st, int key, uint32_t *out_prev_sel
             refresh_search(st);
             return DIRTY_LIST;
         case KEY_CTRL_F1:
-            st->search_mode = (st->search_mode == SEARCH_EN) ? SEARCH_PY : SEARCH_EN;
+            st->search_mode = (st->search_mode == SEARCH_PY) ? SEARCH_EN : SEARCH_PY;
             st->query_len = 0;
             st->query[0] = '\0';
+            ui_invalidate_row_cache();
+            refresh_search(st);
+            return DIRTY_ALL;
+        case KEY_CTRL_F2:
+            if (st->search_mode == SEARCH_PHRASE) {
+                st->search_mode = SEARCH_EN;
+                if (query_has_space(st)) { st->query_len = 0; st->query[0] = '\0'; }
+            } else {
+                st->search_mode = SEARCH_PHRASE;
+                if (st->search_mode == SEARCH_PHRASE && st->query_len > 0 && st->query[0] == ' ') {
+                    st->query_len = 0; st->query[0] = '\0';
+                }
+            }
             ui_invalidate_row_cache();
             refresh_search(st);
             return DIRTY_ALL;
@@ -298,34 +325,32 @@ static DirtyMode handle_search_key(AppState *st, int key, uint32_t *out_prev_sel
                     open_detail(st, hit.word_idx, VIEW_SEARCH);
                     return DIRTY_ALL;
                 }
+            } else if (st->search_mode == SEARCH_PHRASE) {
+                open_phrase_detail(st, st->sel_idx, VIEW_SEARCH);
+                return DIRTY_ALL;
             } else {
                 open_detail(st, st->sel_idx, VIEW_SEARCH);
                 return DIRTY_ALL;
             }
             return DIRTY_NONE;
-        case KEY_CTRL_F2:
+        case KEY_CTRL_F3:
             if (st->query_len > 0 && st->query[0] >= 'a' && st->query[0] <= 'z') {
                 st->az_sel = st->query[0] - 'a';
             }
             st->view = VIEW_AZ_JUMP;
             return DIRTY_ALL;
-        case KEY_CTRL_F3:
+        case KEY_CTRL_F4:
             st->bm_sel = 0;
             st->bm_scroll = 0;
             st->view = VIEW_BOOKMARKS;
             return DIRTY_ALL;
-        case KEY_CTRL_F4:
+        case KEY_CTRL_F5:
             st->hist_sel = 0;
             st->hist_scroll = 0;
             st->view = VIEW_HISTORY;
             return DIRTY_ALL;
-        case KEY_CTRL_F5:
-            st->dark_mode = !st->dark_mode;
-            return DIRTY_ALL;
         case KEY_CTRL_F6:
-            st->quiz_starred_only = 0;
-            pick_quiz_word(st);
-            st->view = VIEW_QUIZ;
+            st->dark_mode = !st->dark_mode;
             return DIRTY_ALL;
         case KEY_CTRL_OPTN:
             if (dict_toggle_source()) {
@@ -342,7 +367,7 @@ static DirtyMode handle_search_key(AppState *st, int key, uint32_t *out_prev_sel
 }
 
 static DirtyMode handle_detail_key(AppState *st, int key) {
-    uint32_t total = dict_count();
+    uint32_t total = st->cur_is_phrase ? g_phrase_count : dict_count();
     int had_msg = (st->status_msg[0] != '\0');
     st->status_msg[0] = '\0';
 
@@ -361,26 +386,41 @@ static DirtyMode handle_detail_key(AppState *st, int key) {
         case KEY_CTRL_LEFT:
         case KEY_CTRL_F1:
             if (st->cur_idx > 0) {
-                open_detail(st, st->cur_idx - 1, st->prev_view);
+                if (st->cur_is_phrase) open_phrase_detail(st, st->cur_idx - 1, st->prev_view);
+                else open_detail(st, st->cur_idx - 1, st->prev_view);
                 return DIRTY_ALL;
             }
             return had_msg ? DIRTY_DETAIL_BODY : DIRTY_NONE;
         case KEY_CTRL_RIGHT:
         case KEY_CTRL_F2:
             if (total > 0 && st->cur_idx + 1 < total) {
-                open_detail(st, st->cur_idx + 1, st->prev_view);
+                if (st->cur_is_phrase) open_phrase_detail(st, st->cur_idx + 1, st->prev_view);
+                else open_detail(st, st->cur_idx + 1, st->prev_view);
                 return DIRTY_ALL;
             }
             return had_msg ? DIRTY_DETAIL_BODY : DIRTY_NONE;
         case KEY_CTRL_F3:
-            toggle_bookmark(st, st->cur_entry.word);
-            return DIRTY_ALL;
-        case KEY_CTRL_F4:
-            if (total > 0) {
-                open_detail(st, rng_next(st) % total, st->prev_view);
+            if (!st->cur_is_phrase) {
+                toggle_bookmark(st, st->cur_entry.word);
                 return DIRTY_ALL;
             }
             return DIRTY_NONE;
+        case KEY_CTRL_F4:
+            if (!st->cur_is_phrase && st->detail_phrase_cnt > 0) {
+                /* Jump straight to phrase search filtered by "<word> " */
+                int wl = (int)strlen(st->cur_entry.word);
+                if (wl > MAX_QUERY - 1) wl = MAX_QUERY - 1;
+                memcpy(st->query, st->cur_entry.word, (size_t)wl);
+                st->query[wl] = ' ';
+                st->query[wl + 1] = '\0';
+                st->query_len = wl + 1;
+                st->search_mode = SEARCH_PHRASE;
+                ui_invalidate_row_cache();
+                refresh_search(st);
+                st->view = VIEW_SEARCH;
+                return DIRTY_ALL;
+            }
+            return had_msg ? DIRTY_DETAIL_BODY : DIRTY_NONE;
         case KEY_CTRL_F5:
             st->dark_mode = !st->dark_mode;
             return DIRTY_ALL;
@@ -531,38 +571,6 @@ static DirtyMode handle_history_key(AppState *st, int key, uint32_t *out_prev_se
     return DIRTY_NONE;
 }
 
-static DirtyMode handle_quiz_key(AppState *st, int key) {
-    switch (key) {
-        case KEY_CTRL_EXE:
-        case KEY_CTRL_F1:
-            if (!st->quiz_entry.word[0]) return DIRTY_NONE;
-            st->quiz_revealed = !st->quiz_revealed;
-            return DIRTY_QUIZ_BODY;
-        case KEY_CTRL_RIGHT:
-        case KEY_CTRL_F2:
-            pick_quiz_word(st);
-            return DIRTY_ALL;
-        case KEY_CTRL_F3:
-            if (st->quiz_entry.word[0]) {
-                toggle_bookmark(st, st->quiz_entry.word);
-                return DIRTY_ALL;
-            }
-            return DIRTY_NONE;
-        case KEY_CTRL_F4:
-            st->quiz_starred_only = !st->quiz_starred_only;
-            pick_quiz_word(st);
-            return DIRTY_ALL;
-        case KEY_CTRL_F5:
-            st->dark_mode = !st->dark_mode;
-            return DIRTY_ALL;
-        case KEY_CTRL_F6:
-        case KEY_CTRL_EXIT:
-            st->view = VIEW_SEARCH;
-            return DIRTY_ALL;
-    }
-    return DIRTY_NONE;
-}
-
 int main(void) {
     Bdisp_EnableColor(1);
     EnableStatusArea(3);
@@ -573,7 +581,6 @@ int main(void) {
     g_state.prev_view = VIEW_SEARCH;
     g_state.search_mode = SEARCH_EN;
     g_state.alpha_lock = 1;
-    g_state.quiz_rng = (uint32_t)RTC_GetTicks() ^ 0xA5A55A5Au;
 
     dict_init();
     bookmarks_load(&g_state);
@@ -597,7 +604,6 @@ int main(void) {
             case VIEW_AZ_JUMP:   dirty = handle_az_key(&g_state, key, &prev_sel);        break;
             case VIEW_BOOKMARKS: dirty = handle_bookmarks_key(&g_state, key, &prev_sel); break;
             case VIEW_HISTORY:   dirty = handle_history_key(&g_state, key, &prev_sel);   break;
-            case VIEW_QUIZ:      dirty = handle_quiz_key(&g_state, key);                 break;
         }
     }
     return 0;
