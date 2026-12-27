@@ -3,6 +3,7 @@
 
 #include <stdint.h>
 #include "dict_data.h"
+#include "lemma.h"
 
 #define MAX_QUERY     28
 #define MAX_BOOKMARKS 64
@@ -42,10 +43,15 @@ typedef struct {
     int        alpha_lock;
 
     /* Search state (index refers to dict word idx in EN mode, or py idx in PY mode) */
-    char       query[MAX_QUERY + 1];
-    int        query_len;
-    uint32_t   sel_idx;
-    uint32_t   scroll_top;
+    char        query[MAX_QUERY + 1];
+    int         query_len;
+    uint32_t    sel_idx;
+    uint32_t    scroll_top;
+
+    /* Lemma / inflection suggestion state (EN search mode) */
+    LemmaResult lemma;
+    char        lemma_zh[64];
+    int         lemma_focused;
 
     /* Detail card state (cached line counts eliminate re-wrapping on scroll!) */
     DictEntry  cur_entry;

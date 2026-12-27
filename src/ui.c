@@ -337,14 +337,48 @@ static void draw_search_pos_only(const AppState *st, const Theme *t) {
     font_draw_text_bg(370 - pw, 33, 375, pos_str, t->text_muted, t->input_bg);
 }
 
+static void draw_lemma_banner(const AppState *st, const Theme *t) {
+    const int ly = 56, row_h = 19;
+    int ry = ly + 2;
+    int is_sel = st->lemma_focused;
+    uint16_t bg = is_sel ? t->accent_soft : RGB565(232, 246, 242);
+    if (st->dark_mode) {
+        bg = is_sel ? RGB565(26, 78, 72) : RGB565(20, 48, 48);
+    }
+    fb_fill_rect(7, ry, 364, row_h, bg);
+    fb_fill_rect(7, ry + 1, 3, row_h - 2, t->py_badge_bg);
+
+    /* Compact tag + base word + inflection label + cached Chinese meaning */
+    uint16_t badge_fg = RGB565(255, 255, 255);
+    int bw = font_measure_utf8("原形") + 8;
+    fb_pill(14, ry + 2, bw, 15, t->py_badge_bg, t->py_badge_bg, bg);
+    font_draw_text_bg(18, ry + 2, 14 + bw - 2, "原形", badge_fg, t->py_badge_bg);
+
+    int x = font_draw_text_bg(14 + bw + 5, ry + 2, 175, st->lemma.base_word,
+                              is_sel ? t->sel_fg : t->text, bg);
+    char lbuf[24];
+    sprintf(lbuf, "(%s)", lemma_kind_label(st->lemma.kind));
+    x = font_draw_text_bg(x + 4, ry + 2, 232, lbuf, t->py_badge_bg, bg);
+    if (st->lemma_zh[0] && x + 8 < 362) {
+        font_draw_text_bg(x + 6, ry + 2, 364, st->lemma_zh,
+                          is_sel ? t->sel_sub : t->text_muted, bg);
+    }
+}
+
 static void draw_search_row(const AppState *st, const Theme *t, int r) {
     const int ly = 56;
     const int row_h = 19;
+    int has_lemma = (st->search_mode == SEARCH_EN && st->lemma.found);
+    if (has_lemma && r == 0) {
+        draw_lemma_banner(st, t);
+        return;
+    }
     int is_py = (st->search_mode == SEARCH_PY);
-    uint32_t idx = st->scroll_top + (uint32_t)r;
+    int data_r = has_lemma ? (r - 1) : r;
+    uint32_t idx = st->scroll_top + (uint32_t)data_r;
     int ry = ly + 2 + r * row_h;
-    const CachedRow *cr = &s_row_cache[r];
-    int is_sel = (cr->valid && idx == st->sel_idx);
+    const CachedRow *cr = &s_row_cache[data_r];
+    int is_sel = (!st->lemma_focused && cr->valid && idx == st->sel_idx);
     uint16_t row_bg = is_sel ? t->sel_bg : t->card;
 
     fb_fill_rect(7, ry, 364, row_h, row_bg);
@@ -616,13 +650,19 @@ void ui_render_dirty(const AppState *st, DirtyMode mode, uint32_t prev_sel) {
 
     if (mode == DIRTY_ROW_PAIR && st->view == VIEW_SEARCH) {
         ensure_search_row_cache(st);
-        int r_old = (int)(prev_sel - st->scroll_top);
-        int r_new = (int)(st->sel_idx - st->scroll_top);
+        int has_lemma = (st->search_mode == SEARCH_EN && st->lemma.found);
+        int r_off = has_lemma ? 1 : 0;
         draw_search_pos_only(st, t);
         Bdisp_PutDisp_DD_stripe(31, 48);
-        if (r_old >= 0 && r_old < LIST_ROWS) draw_search_row(st, t, r_old);
-        if (r_new >= 0 && r_new < LIST_ROWS && r_new != r_old) draw_search_row(st, t, r_new);
-        int rmin = r_old < r_new ? r_old : r_new;
+        if (has_lemma) {
+            /* Safely redraw banner + old/new rows */
+            draw_search_row(st, t, 0);
+        }
+        int r_old = (int)(prev_sel - st->scroll_top) + r_off;
+        int r_new = (int)(st->sel_idx - st->scroll_top) + r_off;
+        if (r_old >= r_off && r_old < LIST_ROWS) draw_search_row(st, t, r_old);
+        if (r_new >= r_off && r_new < LIST_ROWS && r_new != r_old) draw_search_row(st, t, r_new);
+        int rmin = has_lemma ? 0 : (r_old < r_new ? r_old : r_new);
         int rmax = r_old > r_new ? r_old : r_new;
         if (rmin < 0) rmin = 0;
         if (rmax >= LIST_ROWS) rmax = LIST_ROWS - 1;

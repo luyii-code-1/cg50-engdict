@@ -112,6 +112,11 @@ static void ensure_list_scroll(uint32_t sel, uint32_t *scroll_top, uint32_t tota
 }
 
 static void refresh_search(AppState *st) {
+    st->lemma.found = 0;
+    st->lemma.base_word[0] = '\0';
+    st->lemma_zh[0] = '\0';
+    st->lemma_focused = 0;
+
     uint32_t total = active_search_count(st);
     if (total == 0) {
         st->sel_idx = 0;
@@ -124,8 +129,26 @@ static void refresh_search(AppState *st) {
     if (idx >= total) idx = total - 1;
     st->sel_idx = idx;
     st->scroll_top = idx;
-    if (total > LIST_ROWS && st->scroll_top > total - LIST_ROWS) {
-        st->scroll_top = total - LIST_ROWS;
+
+    /* Check word inflection / lemma in EN search mode */
+    if (st->search_mode == SEARCH_EN && st->query_len >= 2) {
+        char wbuf[DICT_MAX_WORD];
+        int is_exact = 0;
+        if (dict_get_word(idx, wbuf, sizeof(wbuf))) {
+            is_exact = (strcasecmp(wbuf, st->query) == 0);
+        }
+        if (lemma_resolve(st->query, &st->lemma)) {
+            char tmpw[DICT_MAX_WORD];
+            dict_get_preview(st->lemma.base_idx, tmpw, sizeof(tmpw),
+                             st->lemma_zh, sizeof(st->lemma_zh));
+            /* Auto-focus the base form when exact inflected word is absent */
+            st->lemma_focused = is_exact ? 0 : 1;
+        }
+    }
+
+    uint32_t vis = (st->search_mode == SEARCH_EN && st->lemma.found) ? (LIST_ROWS - 1) : LIST_ROWS;
+    if (total > vis && st->scroll_top > total - vis) {
+        st->scroll_top = total - vis;
     }
 }
 
@@ -183,6 +206,10 @@ static DirtyMode handle_search_key(AppState *st, int key, uint32_t *out_prev_sel
     uint32_t total = active_search_count(st);
     uint32_t old_sel = st->sel_idx;
     uint32_t old_top = st->scroll_top;
+    int old_lemma = st->lemma.found;
+    uint32_t old_lemma_idx = st->lemma.base_idx;
+    int old_lfocus = st->lemma_focused;
+    uint32_t vis = (st->search_mode == SEARCH_EN && st->lemma.found) ? (LIST_ROWS - 1) : LIST_ROWS;
     *out_prev_sel = old_sel;
 
     int ch = key_to_search_char(key);
@@ -193,7 +220,10 @@ static DirtyMode handle_search_key(AppState *st, int key, uint32_t *out_prev_sel
         /* Instant feedback: echo typed letter in input box BEFORE searching flash! */
         ui_render_dirty(st, DIRTY_INPUT, old_sel);
         refresh_search(st);
-        return (st->scroll_top != old_top || st->sel_idx != old_sel) ? DIRTY_LIST : DIRTY_NONE;
+        return (st->scroll_top != old_top || st->sel_idx != old_sel ||
+                st->lemma.found != old_lemma || st->lemma.base_idx != old_lemma_idx ||
+                st->lemma_focused != old_lfocus)
+                   ? DIRTY_LIST : DIRTY_NONE;
     }
 
     switch (key) {
@@ -202,9 +232,12 @@ static DirtyMode handle_search_key(AppState *st, int key, uint32_t *out_prev_sel
             st->query[--st->query_len] = '\0';
             ui_render_dirty(st, DIRTY_INPUT, old_sel);
             refresh_search(st);
-            return (st->scroll_top != old_top || st->sel_idx != old_sel) ? DIRTY_LIST : DIRTY_NONE;
+            return (st->scroll_top != old_top || st->sel_idx != old_sel ||
+                    st->lemma.found != old_lemma || st->lemma.base_idx != old_lemma_idx ||
+                    st->lemma_focused != old_lfocus)
+                       ? DIRTY_LIST : DIRTY_NONE;
         case KEY_CTRL_AC:
-            if (st->query_len == 0 && st->sel_idx == 0) return DIRTY_NONE;
+            if (st->query_len == 0 && st->sel_idx == 0 && !st->lemma.found) return DIRTY_NONE;
             st->query_len = 0;
             st->query[0] = '\0';
             ui_render_dirty(st, DIRTY_INPUT, old_sel);
@@ -218,30 +251,47 @@ static DirtyMode handle_search_key(AppState *st, int key, uint32_t *out_prev_sel
             refresh_search(st);
             return DIRTY_ALL;
         case KEY_CTRL_UP:
+            if (st->lemma_focused) return DIRTY_NONE;
+            if (st->search_mode == SEARCH_EN && st->lemma.found && st->sel_idx == st->scroll_top) {
+                st->lemma_focused = 1;
+                return DIRTY_ROW_PAIR;
+            }
             if (st->sel_idx == 0) return DIRTY_NONE;
             st->sel_idx--;
-            ensure_list_scroll(st->sel_idx, &st->scroll_top, total, LIST_ROWS);
+            ensure_list_scroll(st->sel_idx, &st->scroll_top, total, vis);
             return (st->scroll_top == old_top) ? DIRTY_ROW_PAIR : DIRTY_LIST;
         case KEY_CTRL_DOWN:
+            if (st->lemma_focused) {
+                st->lemma_focused = 0;
+                return DIRTY_ROW_PAIR;
+            }
             if (total == 0 || st->sel_idx + 1 >= total) return DIRTY_NONE;
             st->sel_idx++;
-            ensure_list_scroll(st->sel_idx, &st->scroll_top, total, LIST_ROWS);
+            ensure_list_scroll(st->sel_idx, &st->scroll_top, total, vis);
             return (st->scroll_top == old_top) ? DIRTY_ROW_PAIR : DIRTY_LIST;
         case KEY_CTRL_PAGEUP:
         case KEY_CTRL_LEFT:
+            st->lemma_focused = 0;
             if (st->sel_idx == 0) return DIRTY_NONE;
-            if (st->sel_idx >= LIST_ROWS) st->sel_idx -= LIST_ROWS;
+            if (st->sel_idx >= vis) st->sel_idx -= vis;
             else st->sel_idx = 0;
-            ensure_list_scroll(st->sel_idx, &st->scroll_top, total, LIST_ROWS);
+            ensure_list_scroll(st->sel_idx, &st->scroll_top, total, vis);
             return DIRTY_LIST;
         case KEY_CTRL_PAGEDOWN:
         case KEY_CTRL_RIGHT:
+            st->lemma_focused = 0;
             if (total == 0 || st->sel_idx + 1 >= total) return DIRTY_NONE;
-            if (st->sel_idx + LIST_ROWS < total) st->sel_idx += LIST_ROWS;
+            if (st->sel_idx + vis < total) st->sel_idx += vis;
             else st->sel_idx = total - 1;
-            ensure_list_scroll(st->sel_idx, &st->scroll_top, total, LIST_ROWS);
+            ensure_list_scroll(st->sel_idx, &st->scroll_top, total, vis);
             return DIRTY_LIST;
         case KEY_CTRL_EXE:
+            if (st->search_mode == SEARCH_EN && st->lemma.found && st->lemma_focused) {
+                open_detail(st, st->lemma.base_idx, VIEW_SEARCH);
+                strncpy(st->status_msg, lemma_kind_label(st->lemma.kind), sizeof(st->status_msg) - 1);
+                st->status_msg[sizeof(st->status_msg) - 1] = '\0';
+                return DIRTY_ALL;
+            }
             if (st->search_mode == SEARCH_PY) {
                 PinyinHit hit;
                 if (dict_py_get(st->sel_idx, &hit)) {
