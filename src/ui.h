@@ -3,6 +3,7 @@
 
 #include <stdint.h>
 #include "dict_data.h"
+#include "fuzzy_py.h"
 #include "lemma.h"
 #include "phrase.h"
 
@@ -46,8 +47,15 @@ typedef struct {
     /* Search state (word idx in EN, py idx in PY, phrase idx in PHRASE) */
     char        query[MAX_QUERY + 1];
     int         query_len;
+    int         query_cursor;
     uint32_t    sel_idx;
     uint32_t    scroll_top;
+
+    /* Fuzzy pinyin state (SEARCH_PY mode) */
+    int         fuzzy_py;
+    FuzzyHit    fuzzy_hits[MAX_FUZZY_HITS];
+    int         fuzzy_count;
+    int         fuzzy_active;
 
     /* Lemma / inflection suggestion state (EN search mode) */
     LemmaResult lemma;

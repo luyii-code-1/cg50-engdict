@@ -21,9 +21,16 @@ typedef struct {
 static BookmarkStore g_bm_store;
 
 static uint32_t active_search_count(const AppState *st) {
-    if (st->search_mode == SEARCH_PY) return dict_py_count();
+    if (st->search_mode == SEARCH_PY) {
+        return st->fuzzy_active ? (uint32_t)st->fuzzy_count : dict_py_count();
+    }
     if (st->search_mode == SEARCH_PHRASE) return g_phrase_count;
     return dict_count();
+}
+
+static void clamp_cursor(AppState *st) {
+    if (st->query_cursor < 0) st->query_cursor = 0;
+    if (st->query_cursor > st->query_len) st->query_cursor = st->query_len;
 }
 
 static void bookmarks_load(AppState *st) {
@@ -103,11 +110,93 @@ static void ensure_list_scroll(uint32_t sel, uint32_t *scroll_top, uint32_t tota
     if (total <= vis) *scroll_top = 0;
 }
 
+static int py_prefix_match_ci(const char *py, const char *prefix) {
+    while (*prefix) {
+        int a = (unsigned char)*py++;
+        int b = (unsigned char)*prefix++;
+        if (a >= 'A' && a <= 'Z') a += 32;
+        if (b >= 'A' && b <= 'Z') b += 32;
+        if (a != b) return 0;
+    }
+    return 1;
+}
+
+static int fuzzy_contains_word(const FuzzyHit *arr, int cnt, uint32_t word_idx) {
+    for (int i = 0; i < cnt; i++) {
+        if (arr[i].hit.word_idx == word_idx) return 1;
+    }
+    return 0;
+}
+
+static int refresh_search_py_fuzzy(AppState *st) {
+    if (!st->fuzzy_py || st->query_len < 2) return 0;
+
+    int cnt = 0;
+    uint32_t py_total = dict_py_count();
+    uint32_t exact_lb = dict_py_lower_bound(st->query);
+
+    /* Step 1: collect up to LIST_ROWS exact prefix matches first */
+    int exact_cnt = 0;
+    for (uint32_t i = exact_lb; i < py_total && exact_cnt < LIST_ROWS; i++) {
+        PinyinHit h;
+        if (!dict_py_get(i, &h)) break;
+        if (!py_prefix_match_ci(h.pinyin, st->query)) break;
+        if (!fuzzy_contains_word(st->fuzzy_hits, cnt, h.word_idx)) {
+            st->fuzzy_hits[cnt].hit = h;
+            st->fuzzy_hits[cnt].is_fuzzy = 0;
+            cnt++;
+        }
+        exact_cnt++;
+    }
+    /* Fast path: when exact matches already fill a full page, skip all fuzzy flash reads */
+    if (exact_cnt >= LIST_ROWS) return 0;
+
+    /* Step 2: probe bounded prioritized fuzzy variants */
+    char variants[MAX_FUZZY_VARIANTS][MAX_FUZZY_LEN];
+    int vcnt = fuzzy_py_gen_variants(st->query, variants, MAX_FUZZY_VARIANTS);
+    int fuzzy_only = 0;
+
+    for (int v = 0; v < vcnt && cnt < MAX_FUZZY_HITS; v++) {
+        uint32_t vlb = dict_py_lower_bound(variants[v]);
+        int added_this_var = 0;
+        for (uint32_t i = vlb; i < py_total && added_this_var < 4 && cnt < MAX_FUZZY_HITS; i++) {
+            PinyinHit h;
+            if (!dict_py_get(i, &h)) break;
+            if (!py_prefix_match_ci(h.pinyin, variants[v])) break;
+            if (!fuzzy_contains_word(st->fuzzy_hits, cnt, h.word_idx)) {
+                st->fuzzy_hits[cnt].hit = h;
+                st->fuzzy_hits[cnt].is_fuzzy = 1;
+                cnt++;
+                fuzzy_only++;
+                added_this_var++;
+            }
+        }
+    }
+
+    if (fuzzy_only > 0) {
+        st->fuzzy_count = cnt;
+        st->fuzzy_active = 1;
+        st->sel_idx = 0;
+        st->scroll_top = 0;
+        ui_invalidate_row_cache();
+        return 1;
+    }
+    return 0;
+}
+
 static void refresh_search(AppState *st) {
     st->lemma.found = 0;
     st->lemma.base_word[0] = '\0';
     st->lemma_zh[0] = '\0';
     st->lemma_focused = 0;
+    st->fuzzy_active = 0;
+    st->fuzzy_count = 0;
+
+    if (st->search_mode == SEARCH_PY) {
+        if (refresh_search_py_fuzzy(st)) {
+            return;
+        }
+    }
 
     uint32_t total = active_search_count(st);
     if (total == 0) {
@@ -220,16 +309,22 @@ static DirtyMode handle_search_key(AppState *st, int key, uint32_t *out_prev_sel
     int old_lemma = st->lemma.found;
     uint32_t old_lemma_idx = st->lemma.base_idx;
     int old_lfocus = st->lemma_focused;
+    int old_fuz_active = st->fuzzy_active;
     uint32_t vis = (st->search_mode == SEARCH_EN && st->lemma.found) ? (LIST_ROWS - 1) : LIST_ROWS;
     *out_prev_sel = old_sel;
+
+    clamp_cursor(st);
 
     int ch = key_to_search_char(key);
     if (ch) {
         if (st->query_len >= MAX_QUERY) return DIRTY_NONE;
         /* Ignore leading spaces */
-        if (ch == ' ' && st->query_len == 0) return DIRTY_NONE;
-        st->query[st->query_len++] = (char)ch;
-        st->query[st->query_len] = '\0';
+        if (ch == ' ' && st->query_cursor == 0) return DIRTY_NONE;
+        for (int i = st->query_len; i >= st->query_cursor; i--) {
+            st->query[i + 1] = st->query[i];
+        }
+        st->query[st->query_cursor++] = (char)ch;
+        st->query_len++;
 
         /* Auto-switch EN -> PHRASE as soon as user types a space! */
         if (ch == ' ' && st->search_mode == SEARCH_EN) {
@@ -241,26 +336,40 @@ static DirtyMode handle_search_key(AppState *st, int key, uint32_t *out_prev_sel
 
         ui_render_dirty(st, DIRTY_INPUT, old_sel);
         refresh_search(st);
-        return (st->scroll_top != old_top || st->sel_idx != old_sel ||
+        return (st->fuzzy_active || old_fuz_active ||
+                st->scroll_top != old_top || st->sel_idx != old_sel ||
                 st->lemma.found != old_lemma || st->lemma.base_idx != old_lemma_idx ||
                 st->lemma_focused != old_lfocus)
                    ? DIRTY_LIST : DIRTY_NONE;
     }
 
     switch (key) {
+        case KEY_CTRL_LEFT:
+            if (st->query_cursor <= 0) return DIRTY_NONE;
+            st->query_cursor--;
+            return DIRTY_INPUT;
+        case KEY_CTRL_RIGHT:
+            if (st->query_cursor >= st->query_len) return DIRTY_NONE;
+            st->query_cursor++;
+            return DIRTY_INPUT;
         case KEY_CTRL_DEL:
-            if (st->query_len == 0) return DIRTY_NONE;
-            st->query[--st->query_len] = '\0';
-            /* Auto-switch back from PHRASE -> EN only when no space remains? Keep manual F2 sticky if entered via F2 */
+            if (st->query_cursor == 0) return DIRTY_NONE;
+            for (int i = st->query_cursor - 1; i < st->query_len; i++) {
+                st->query[i] = st->query[i + 1];
+            }
+            st->query_cursor--;
+            st->query_len--;
             ui_render_dirty(st, DIRTY_INPUT, old_sel);
             refresh_search(st);
-            return (st->scroll_top != old_top || st->sel_idx != old_sel ||
+            return (st->fuzzy_active || old_fuz_active ||
+                    st->scroll_top != old_top || st->sel_idx != old_sel ||
                     st->lemma.found != old_lemma || st->lemma.base_idx != old_lemma_idx ||
                     st->lemma_focused != old_lfocus)
                        ? DIRTY_LIST : DIRTY_NONE;
         case KEY_CTRL_AC:
             if (st->query_len == 0 && st->sel_idx == 0 && !st->lemma.found) return DIRTY_NONE;
             st->query_len = 0;
+            st->query_cursor = 0;
             st->query[0] = '\0';
             ui_render_dirty(st, DIRTY_INPUT, old_sel);
             refresh_search(st);
@@ -268,6 +377,7 @@ static DirtyMode handle_search_key(AppState *st, int key, uint32_t *out_prev_sel
         case KEY_CTRL_F1:
             st->search_mode = (st->search_mode == SEARCH_PY) ? SEARCH_EN : SEARCH_PY;
             st->query_len = 0;
+            st->query_cursor = 0;
             st->query[0] = '\0';
             ui_invalidate_row_cache();
             refresh_search(st);
@@ -275,13 +385,20 @@ static DirtyMode handle_search_key(AppState *st, int key, uint32_t *out_prev_sel
         case KEY_CTRL_F2:
             if (st->search_mode == SEARCH_PHRASE) {
                 st->search_mode = SEARCH_EN;
-                if (query_has_space(st)) { st->query_len = 0; st->query[0] = '\0'; }
+                if (query_has_space(st)) {
+                    st->query_len = 0;
+                    st->query_cursor = 0;
+                    st->query[0] = '\0';
+                }
             } else {
                 st->search_mode = SEARCH_PHRASE;
-                if (st->search_mode == SEARCH_PHRASE && st->query_len > 0 && st->query[0] == ' ') {
-                    st->query_len = 0; st->query[0] = '\0';
+                if (st->query_len > 0 && st->query[0] == ' ') {
+                    st->query_len = 0;
+                    st->query_cursor = 0;
+                    st->query[0] = '\0';
                 }
             }
+            clamp_cursor(st);
             ui_invalidate_row_cache();
             refresh_search(st);
             return DIRTY_ALL;
@@ -305,7 +422,6 @@ static DirtyMode handle_search_key(AppState *st, int key, uint32_t *out_prev_sel
             ensure_list_scroll(st->sel_idx, &st->scroll_top, total, vis);
             return (st->scroll_top == old_top) ? DIRTY_ROW_PAIR : DIRTY_LIST;
         case KEY_CTRL_PAGEUP:
-        case KEY_CTRL_LEFT:
             st->lemma_focused = 0;
             if (st->sel_idx == 0) return DIRTY_NONE;
             if (st->sel_idx >= vis) st->sel_idx -= vis;
@@ -313,7 +429,6 @@ static DirtyMode handle_search_key(AppState *st, int key, uint32_t *out_prev_sel
             ensure_list_scroll(st->sel_idx, &st->scroll_top, total, vis);
             return DIRTY_LIST;
         case KEY_CTRL_PAGEDOWN:
-        case KEY_CTRL_RIGHT:
             st->lemma_focused = 0;
             if (total == 0 || st->sel_idx + 1 >= total) return DIRTY_NONE;
             if (st->sel_idx + vis < total) st->sel_idx += vis;
@@ -328,10 +443,17 @@ static DirtyMode handle_search_key(AppState *st, int key, uint32_t *out_prev_sel
                 return DIRTY_ALL;
             }
             if (st->search_mode == SEARCH_PY) {
-                PinyinHit hit;
-                if (dict_py_get(st->sel_idx, &hit)) {
-                    open_detail(st, hit.word_idx, VIEW_SEARCH);
-                    return DIRTY_ALL;
+                if (st->fuzzy_active) {
+                    if (st->sel_idx < (uint32_t)st->fuzzy_count) {
+                        open_detail(st, st->fuzzy_hits[st->sel_idx].hit.word_idx, VIEW_SEARCH);
+                        return DIRTY_ALL;
+                    }
+                } else {
+                    PinyinHit hit;
+                    if (dict_py_get(st->sel_idx, &hit)) {
+                        open_detail(st, hit.word_idx, VIEW_SEARCH);
+                        return DIRTY_ALL;
+                    }
                 }
             } else if (st->search_mode == SEARCH_PHRASE) {
                 open_phrase_detail(st, st->sel_idx, VIEW_SEARCH);
@@ -342,6 +464,12 @@ static DirtyMode handle_search_key(AppState *st, int key, uint32_t *out_prev_sel
             }
             return DIRTY_NONE;
         case KEY_CTRL_F3:
+            if (st->search_mode == SEARCH_PY) {
+                st->fuzzy_py = !st->fuzzy_py;
+                ui_invalidate_row_cache();
+                refresh_search(st);
+                return DIRTY_ALL;
+            }
             if (st->query_len > 0 && st->query[0] >= 'a' && st->query[0] <= 'z') {
                 st->az_sel = st->query[0] - 'a';
             }
@@ -360,6 +488,7 @@ static DirtyMode handle_search_key(AppState *st, int key, uint32_t *out_prev_sel
         case KEY_CTRL_F6:
             if (st->query_len == 0 && st->sel_idx == 0 && !st->lemma.found) return DIRTY_NONE;
             st->query_len = 0;
+            st->query_cursor = 0;
             st->query[0] = '\0';
             ui_render_dirty(st, DIRTY_INPUT, old_sel);
             refresh_search(st);
@@ -428,6 +557,7 @@ static DirtyMode handle_detail_key(AppState *st, int key) {
                 st->query[wl] = ' ';
                 st->query[wl + 1] = '\0';
                 st->query_len = wl + 1;
+                st->query_cursor = st->query_len;
                 st->search_mode = SEARCH_PHRASE;
                 ui_invalidate_row_cache();
                 refresh_search(st);
@@ -479,6 +609,7 @@ static DirtyMode handle_az_key(AppState *st, int key, uint32_t *out_prev_sel) {
             st->query[0] = (char)('a' + st->az_sel);
             st->query[1] = '\0';
             st->query_len = 1;
+            st->query_cursor = 1;
             refresh_search(st);
             st->view = VIEW_SEARCH;
             return DIRTY_ALL;
@@ -598,6 +729,7 @@ int main(void) {
     g_state.prev_view = VIEW_SEARCH;
     g_state.search_mode = SEARCH_EN;
     g_state.alpha_lock = 1;
+    g_state.fuzzy_py = 1;
 
     dict_init();
     bookmarks_load(&g_state);

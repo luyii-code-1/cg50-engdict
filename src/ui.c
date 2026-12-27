@@ -43,6 +43,7 @@ typedef struct {
     char    pinyin[28];
     uint8_t valid;
     uint8_t starred;
+    uint8_t is_fuzzy;
 } CachedRow;
 
 static CachedRow s_row_cache[LIST_ROWS];
@@ -50,10 +51,12 @@ static int       s_cache_view = -1;
 static int       s_cache_mode = -1;
 static int       s_cache_ext  = -1;
 static int       s_cache_cnt  = -1;
+static int       s_cache_fuz  = -1;
 static uint32_t  s_cache_top  = 0xFFFFFFFFu;
 
 void ui_invalidate_row_cache(void) {
     s_cache_view = -1;
+    s_cache_fuz  = -1;
     s_cache_top  = 0xFFFFFFFFu;
 }
 
@@ -76,7 +79,9 @@ static uint16_t mode_border(const AppState *st) {
 }
 
 static uint32_t active_search_total(const AppState *st) {
-    if (st->search_mode == SEARCH_PY) return dict_py_count();
+    if (st->search_mode == SEARCH_PY) {
+        return st->fuzzy_active ? (uint32_t)st->fuzzy_count : dict_py_count();
+    }
     if (st->search_mode == SEARCH_PHRASE) return g_phrase_count;
     return dict_count();
 }
@@ -92,10 +97,12 @@ int ui_is_bookmarked(const AppState *st, const char *word) {
 
 static void ensure_search_row_cache(const AppState *st) {
     int ext_id = dict_using_ext();
+    int fuz_id = (st->search_mode == SEARCH_PY && st->fuzzy_active) ? 1 : 0;
     uint32_t total = active_search_total(st);
     if (s_cache_view == (int)VIEW_SEARCH &&
         s_cache_mode == (int)st->search_mode &&
         s_cache_ext  == ext_id &&
+        s_cache_fuz  == fuz_id &&
         s_cache_cnt  == (int)total &&
         s_cache_top  == st->scroll_top) {
         return;
@@ -106,20 +113,33 @@ static void ensure_search_row_cache(const AppState *st) {
         CachedRow *cr = &s_row_cache[r];
         if (idx >= total) {
             cr->valid = 0;
+            cr->is_fuzzy = 0;
             continue;
         }
         cr->valid = 1;
+        cr->is_fuzzy = 0;
         if (st->search_mode == SEARCH_PY) {
-            PinyinHit hit;
-            if (dict_py_get(idx, &hit)) {
-                dict_get_word(hit.word_idx, cr->word, sizeof(cr->word));
-                strncpy(cr->sub, hit.zh_term, sizeof(cr->sub) - 1);
+            if (st->fuzzy_active) {
+                const FuzzyHit *fh = &st->fuzzy_hits[idx];
+                dict_get_word(fh->hit.word_idx, cr->word, sizeof(cr->word));
+                strncpy(cr->sub, fh->hit.zh_term, sizeof(cr->sub) - 1);
                 cr->sub[sizeof(cr->sub) - 1] = '\0';
-                strncpy(cr->pinyin, hit.pinyin, sizeof(cr->pinyin) - 1);
+                strncpy(cr->pinyin, fh->hit.pinyin, sizeof(cr->pinyin) - 1);
                 cr->pinyin[sizeof(cr->pinyin) - 1] = '\0';
                 cr->starred = (uint8_t)ui_is_bookmarked(st, cr->word);
+                cr->is_fuzzy = fh->is_fuzzy;
             } else {
-                cr->valid = 0;
+                PinyinHit hit;
+                if (dict_py_get(idx, &hit)) {
+                    dict_get_word(hit.word_idx, cr->word, sizeof(cr->word));
+                    strncpy(cr->sub, hit.zh_term, sizeof(cr->sub) - 1);
+                    cr->sub[sizeof(cr->sub) - 1] = '\0';
+                    strncpy(cr->pinyin, hit.pinyin, sizeof(cr->pinyin) - 1);
+                    cr->pinyin[sizeof(cr->pinyin) - 1] = '\0';
+                    cr->starred = (uint8_t)ui_is_bookmarked(st, cr->word);
+                } else {
+                    cr->valid = 0;
+                }
             }
         } else if (st->search_mode == SEARCH_PHRASE) {
             PhraseEntry pe;
@@ -143,6 +163,7 @@ static void ensure_search_row_cache(const AppState *st) {
     s_cache_view = (int)VIEW_SEARCH;
     s_cache_mode = (int)st->search_mode;
     s_cache_ext  = ext_id;
+    s_cache_fuz  = fuz_id;
     s_cache_cnt  = (int)total;
     s_cache_top  = st->scroll_top;
 }
@@ -279,6 +300,14 @@ static void draw_scrollbar(int x, int y, int h, int total, int visible, int pos)
     fb_hline(x + 1, thumb_y + thumb_h - 1, 2, ANT_BORDER);
 }
 
+static int measure_ascii_range(const char *s, int start, int end) {
+    int w = 0;
+    for (int i = start; i < end && s[i]; i++) {
+        w += font_char_width((uint32_t)(unsigned char)s[i]);
+    }
+    return w;
+}
+
 static void draw_search_input_box(const AppState *st, int draw_border) {
     const int ix = 6, iy = 28, iw = 372, ih = 24;
     uint16_t acc = mode_color(st);
@@ -290,23 +319,53 @@ static void draw_search_input_box(const AppState *st, int draw_border) {
         fb_fill_rect(ix + 23, iy + 2, iw - 26, ih - 4, ANT_BG_CONTAINER);
     }
 
-    int tx = ix + 24;
-    if (st->query_len > 0) {
-        int endx = font_draw_text_bg(tx, iy + 5, 282, st->query, ANT_TEXT, ANT_BG_CONTAINER);
-        fb_fill_rect(endx + 2, iy + 5, 2, 14, acc);
-    } else {
-        const char *ph = (st->search_mode == SEARCH_PY) ? "输入拼音 (如 pingguo)"
-                       : (st->search_mode == SEARCH_PHRASE) ? "输入词组 (如 look up)"
-                       : "输入单词 / 变形 / 空格查词组";
-        font_draw_text_bg(tx + 2, iy + 5, 282, ph, ANT_TEXT_MUTED, ANT_BG_CONTAINER);
-        fb_fill_rect(tx, iy + 5, 2, 14, acc);
-    }
-
     uint32_t total = active_search_total(st);
     char pos_str[24];
     sprintf(pos_str, "%lu/%lu", (unsigned long)(total ? st->sel_idx + 1 : 0), (unsigned long)total);
     int pw = font_measure_utf8(pos_str);
-    font_draw_text_bg(ix + iw - pw - 8, iy + 5, ix + iw - 3, pos_str, ANT_TEXT_MUTED, ANT_BG_CONTAINER);
+    int pos_x = ix + iw - pw - 8;
+    font_draw_text_bg(pos_x, iy + 5, ix + iw - 3, pos_str, ANT_TEXT_MUTED, ANT_BG_CONTAINER);
+
+    int tx = ix + 24;
+    int max_text_x = pos_x - 8;
+    if (max_text_x > 286) max_text_x = 286;
+    int avail_w = max_text_x - tx - 3;
+
+    if (st->query_len > 0) {
+        int cur = st->query_cursor;
+        if (cur < 0) cur = 0;
+        if (cur > st->query_len) cur = st->query_len;
+
+        /* Horizontal viewport windowing so long queries never clip the caret or overlap pos_str */
+        int view_start = 0;
+        while (view_start < cur && measure_ascii_range(st->query, view_start, cur) > avail_w) {
+            view_start++;
+        }
+
+        if (view_start > 0) {
+            /* Subtle left-overflow indicator dot column */
+            fb_fill_rect(tx - 2, iy + 11, 1, 2, ANT_BORDER);
+        }
+
+        font_draw_text_bg(tx, iy + 5, max_text_x, st->query + view_start, ANT_TEXT, ANT_BG_CONTAINER);
+
+        int prefix_w = measure_ascii_range(st->query, view_start, cur);
+        int cx = tx + prefix_w;
+        int cw = (cur < st->query_len) ? 1 : 2;
+        int cy = (cur < st->query_len) ? (iy + 4) : (iy + 5);
+        int ch = (cur < st->query_len) ? 15 : 14;
+        if (cur == st->query_len && prefix_w > 0) cx += 1;
+        if (cx + cw > max_text_x) cx = max_text_x - cw;
+        if (cx < tx) cx = tx;
+        fb_fill_rect(cx, cy, cw, ch, acc);
+    } else {
+        const char *ph = (st->search_mode == SEARCH_PY)
+                       ? (st->fuzzy_py ? "输入拼音 (模糊如 zishi/pinguo)" : "输入拼音 (精确如 pingguo)")
+                       : (st->search_mode == SEARCH_PHRASE) ? "输入词组 (如 look up)"
+                       : "输入单词 / 变形 / 空格查词组";
+        fb_fill_rect(tx, iy + 5, 2, 14, acc);
+        font_draw_text_bg(tx + 4, iy + 5, max_text_x, ph, ANT_TEXT_MUTED, ANT_BG_CONTAINER);
+    }
 }
 
 static void draw_search_pos_only(const AppState *st) {
@@ -374,7 +433,12 @@ static void draw_search_row(const AppState *st, int r) {
     if (st->search_mode == SEARCH_PY) {
         font_draw_text_bg(cx, ry + 2, 128, cr->sub, is_sel ? ANT_GREEN : ANT_TEXT, row_bg);
         font_draw_text_bg(134, ry + 2, 232, cr->pinyin, ANT_GREEN, row_bg);
-        font_draw_text_bg(238, ry + 2, 364, cr->word, is_sel ? ANT_BLUE_TEXT : ANT_BLUE, row_bg);
+        int word_max_x = cr->is_fuzzy ? 340 : 364;
+        font_draw_text_bg(238, ry + 2, word_max_x, cr->word, is_sel ? ANT_BLUE_TEXT : ANT_BLUE, row_bg);
+        if (cr->is_fuzzy) {
+            fb_pill(344, ry + 2, 20, 15, ANT_GREEN_BG, ANT_GREEN_BORDER, row_bg);
+            font_draw_text_bg(347, ry + 2, 363, "近", ANT_GREEN, ANT_GREEN_BG);
+        }
     } else if (st->search_mode == SEARCH_PHRASE) {
         font_draw_text_bg(cx, ry + 2, 174, cr->word, is_sel ? ANT_PURPLE : ANT_TEXT, row_bg);
         font_draw_text_bg(180, ry + 2, 364, cr->sub, is_sel ? ANT_TEXT_SUB : ANT_TEXT_MUTED, row_bg);
@@ -401,12 +465,14 @@ static void draw_search_view(const AppState *st) {
     const char *fkeys[6] = {
         (st->search_mode == SEARCH_PY) ? "英汉" : "拼音",
         "词组",
-        "A-Z",
+        (st->search_mode == SEARCH_PY) ? "模糊" : "A-Z",
         "收藏",
         "历史",
         "清空"
     };
-    int hi = (st->search_mode == SEARCH_PHRASE) ? 1 : (st->search_mode == SEARCH_PY ? 0 : -1);
+    int hi = (st->search_mode == SEARCH_PHRASE) ? 1
+           : (st->search_mode == SEARCH_PY) ? (st->fuzzy_py ? 2 : -1)
+           : -1;
     draw_fkey_bar(fkeys, hi, mode_color(st));
 }
 
