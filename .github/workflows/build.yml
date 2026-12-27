@@ -68,7 +68,7 @@ jobs:
           $bytes = [System.IO.File]::ReadAllBytes($file.FullName)
           $magic = [System.Text.Encoding]::ASCII.GetString($bytes[0..7])
           Write-Host ("Built ENGDICT.g3a: {0:N0} bytes ({1:N1} KB), header magic='{2}'" -f $file.Length, ($file.Length / 1024), $magic)
-          & "$sdk\bin\sh3eb-elf-size.exe" -t build/*.o
+          & "$sdk\bin\sh3eb-elf-size.exe" -t ((Get-ChildItem "build\*.o").FullName)
 
       - name: Upload ENGDICT.g3a artifact
         uses: actions/upload-artifact@v4
