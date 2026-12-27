@@ -23,6 +23,17 @@ typedef enum {
     SEARCH_PY = 1
 } SearchMode;
 
+typedef enum {
+    DIRTY_NONE = 0,
+    DIRTY_ALL,
+    DIRTY_INPUT,       /* Only search input box text + caret */
+    DIRTY_LIST,        /* Search input pos + candidate list + scrollbar */
+    DIRTY_ROW_PAIR,    /* Only old & new selected row + pos indicator */
+    DIRTY_DETAIL_BODY, /* Only scrollable definition body + scrollbar */
+    DIRTY_AZ_PAIR,     /* Only old & new A-Z tile */
+    DIRTY_QUIZ_BODY    /* Only quiz meaning area + F1 pill */
+} DirtyMode;
+
 typedef struct {
     AppView    view;
     AppView    prev_view;
@@ -36,10 +47,12 @@ typedef struct {
     uint32_t   sel_idx;
     uint32_t   scroll_top;
 
-    /* Detail card state */
+    /* Detail card state (cached line counts eliminate re-wrapping on scroll!) */
     DictEntry  cur_entry;
     uint32_t   cur_idx;
     int        detail_scroll;
+    int        detail_zh_lines;
+    int        detail_total_lines;
 
     /* A-Z quick jump state */
     int        az_sel;
@@ -66,6 +79,9 @@ typedef struct {
     char       status_msg[40];
 } AppState;
 
+void ui_invalidate_row_cache(void);
+void ui_compute_detail_metrics(AppState *st);
+void ui_render_dirty(const AppState *st, DirtyMode mode, uint32_t prev_sel);
 void ui_render(const AppState *st);
 int  ui_is_bookmarked(const AppState *st, const char *word);
 

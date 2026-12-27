@@ -52,12 +52,19 @@ void fb_draw_search_icon(int x, int y, uint16_t color);
 
 /* Smooth 2-bit anti-aliased text rendering */
 int font_draw_text(int x, int y, int max_x, const char *s, uint16_t color);
+/* Fast path using precomputed 4-level RGB565 LUT for solid background `bg` */
+int font_draw_text_bg(int x, int y, int max_x, const char *s, uint16_t color, uint16_t bg);
 int font_draw_head(int x, int y, int max_x, const char *s, uint16_t color);
+int font_draw_head_bg(int x, int y, int max_x, const char *s, uint16_t color, uint16_t bg);
 
-/* Word-wrapped UTF-8 body rendering with optional POS pill highlight */
+/* Word-wrapped UTF-8 body rendering with optional POS color highlight */
 int font_draw_wrapped(int x, int y, int max_w, int line_h,
                       const char *text, uint16_t color,
                       int skip_lines, int max_lines,
                       int color_pos_prefix, uint16_t pos_color);
+int font_draw_wrapped_bg(int x, int y, int max_w, int line_h,
+                         const char *text, uint16_t color, uint16_t bg,
+                         int skip_lines, int max_lines,
+                         int color_pos_prefix, uint16_t pos_color);
 
 #endif /* FONT_CJK_H */

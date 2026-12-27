@@ -52,6 +52,7 @@ static void bookmarks_save(const AppState *st) {
 
 static void toggle_bookmark(AppState *st, const char *word) {
     if (!word || !word[0]) return;
+    ui_invalidate_row_cache();
     for (int i = 0; i < st->bm_count; i++) {
         if (strcmp(st->bookmarks[i], word) == 0) {
             for (int j = i; j < st->bm_count - 1; j++) {
@@ -79,6 +80,7 @@ static void push_history(AppState *st, const char *word) {
     if (!word || !word[0]) return;
     for (int i = 0; i < st->hist_count; i++) {
         if (strcmp(st->history[i], word) == 0) {
+            if (i == 0) return;
             char tmp[DICT_MAX_WORD];
             memcpy(tmp, st->history[i], DICT_MAX_WORD);
             for (int j = i; j > 0; j--) memcpy(st->history[j], st->history[j - 1], DICT_MAX_WORD);
@@ -134,6 +136,7 @@ static void open_detail(AppState *st, uint32_t idx, AppView from_view) {
     st->detail_scroll = 0;
     st->status_msg[0] = '\0';
     dict_get_entry(idx, &st->cur_entry);
+    ui_compute_detail_metrics(st);
     push_history(st, st->cur_entry.word);
     st->view = VIEW_DETAIL;
 }
@@ -176,150 +179,185 @@ static int key_to_search_char(int key) {
     return 0;
 }
 
-static void handle_search_key(AppState *st, int key) {
+static DirtyMode handle_search_key(AppState *st, int key, uint32_t *out_prev_sel) {
     uint32_t total = active_search_count(st);
+    uint32_t old_sel = st->sel_idx;
+    uint32_t old_top = st->scroll_top;
+    *out_prev_sel = old_sel;
+
     int ch = key_to_search_char(key);
     if (ch) {
-        if (st->query_len < MAX_QUERY) {
-            st->query[st->query_len++] = (char)ch;
-            st->query[st->query_len] = '\0';
-            refresh_search(st);
-        }
-        return;
+        if (st->query_len >= MAX_QUERY) return DIRTY_NONE;
+        st->query[st->query_len++] = (char)ch;
+        st->query[st->query_len] = '\0';
+        /* Instant feedback: echo typed letter in input box BEFORE searching flash! */
+        ui_render_dirty(st, DIRTY_INPUT, old_sel);
+        refresh_search(st);
+        return (st->scroll_top != old_top || st->sel_idx != old_sel) ? DIRTY_LIST : DIRTY_NONE;
     }
 
     switch (key) {
         case KEY_CTRL_DEL:
-            if (st->query_len > 0) {
-                st->query[--st->query_len] = '\0';
-                refresh_search(st);
-            }
-            break;
+            if (st->query_len == 0) return DIRTY_NONE;
+            st->query[--st->query_len] = '\0';
+            ui_render_dirty(st, DIRTY_INPUT, old_sel);
+            refresh_search(st);
+            return (st->scroll_top != old_top || st->sel_idx != old_sel) ? DIRTY_LIST : DIRTY_NONE;
         case KEY_CTRL_AC:
+            if (st->query_len == 0 && st->sel_idx == 0) return DIRTY_NONE;
             st->query_len = 0;
             st->query[0] = '\0';
+            ui_render_dirty(st, DIRTY_INPUT, old_sel);
             refresh_search(st);
-            break;
+            return DIRTY_LIST;
         case KEY_CTRL_F1:
-            /* Toggle English <-> Pinyin search mode */
             st->search_mode = (st->search_mode == SEARCH_EN) ? SEARCH_PY : SEARCH_EN;
             st->query_len = 0;
             st->query[0] = '\0';
+            ui_invalidate_row_cache();
             refresh_search(st);
-            break;
+            return DIRTY_ALL;
         case KEY_CTRL_UP:
-            if (st->sel_idx > 0) {
-                st->sel_idx--;
-                ensure_list_scroll(st->sel_idx, &st->scroll_top, total, LIST_ROWS);
-            }
-            break;
+            if (st->sel_idx == 0) return DIRTY_NONE;
+            st->sel_idx--;
+            ensure_list_scroll(st->sel_idx, &st->scroll_top, total, LIST_ROWS);
+            return (st->scroll_top == old_top) ? DIRTY_ROW_PAIR : DIRTY_LIST;
         case KEY_CTRL_DOWN:
-            if (total > 0 && st->sel_idx + 1 < total) {
-                st->sel_idx++;
-                ensure_list_scroll(st->sel_idx, &st->scroll_top, total, LIST_ROWS);
-            }
-            break;
+            if (total == 0 || st->sel_idx + 1 >= total) return DIRTY_NONE;
+            st->sel_idx++;
+            ensure_list_scroll(st->sel_idx, &st->scroll_top, total, LIST_ROWS);
+            return (st->scroll_top == old_top) ? DIRTY_ROW_PAIR : DIRTY_LIST;
         case KEY_CTRL_PAGEUP:
         case KEY_CTRL_LEFT:
+            if (st->sel_idx == 0) return DIRTY_NONE;
             if (st->sel_idx >= LIST_ROWS) st->sel_idx -= LIST_ROWS;
             else st->sel_idx = 0;
             ensure_list_scroll(st->sel_idx, &st->scroll_top, total, LIST_ROWS);
-            break;
+            return DIRTY_LIST;
         case KEY_CTRL_PAGEDOWN:
         case KEY_CTRL_RIGHT:
-            if (total > 0) {
-                if (st->sel_idx + LIST_ROWS < total) st->sel_idx += LIST_ROWS;
-                else st->sel_idx = total - 1;
-                ensure_list_scroll(st->sel_idx, &st->scroll_top, total, LIST_ROWS);
-            }
-            break;
+            if (total == 0 || st->sel_idx + 1 >= total) return DIRTY_NONE;
+            if (st->sel_idx + LIST_ROWS < total) st->sel_idx += LIST_ROWS;
+            else st->sel_idx = total - 1;
+            ensure_list_scroll(st->sel_idx, &st->scroll_top, total, LIST_ROWS);
+            return DIRTY_LIST;
         case KEY_CTRL_EXE:
             if (st->search_mode == SEARCH_PY) {
                 PinyinHit hit;
                 if (dict_py_get(st->sel_idx, &hit)) {
                     open_detail(st, hit.word_idx, VIEW_SEARCH);
+                    return DIRTY_ALL;
                 }
             } else {
                 open_detail(st, st->sel_idx, VIEW_SEARCH);
+                return DIRTY_ALL;
             }
-            break;
+            return DIRTY_NONE;
         case KEY_CTRL_F2:
             if (st->query_len > 0 && st->query[0] >= 'a' && st->query[0] <= 'z') {
                 st->az_sel = st->query[0] - 'a';
             }
             st->view = VIEW_AZ_JUMP;
-            break;
+            return DIRTY_ALL;
         case KEY_CTRL_F3:
             st->bm_sel = 0;
             st->bm_scroll = 0;
             st->view = VIEW_BOOKMARKS;
-            break;
+            return DIRTY_ALL;
         case KEY_CTRL_F4:
             st->hist_sel = 0;
             st->hist_scroll = 0;
             st->view = VIEW_HISTORY;
-            break;
+            return DIRTY_ALL;
         case KEY_CTRL_F5:
             st->dark_mode = !st->dark_mode;
-            break;
+            return DIRTY_ALL;
         case KEY_CTRL_F6:
             st->quiz_starred_only = 0;
             pick_quiz_word(st);
             st->view = VIEW_QUIZ;
-            break;
+            return DIRTY_ALL;
         case KEY_CTRL_OPTN:
             if (dict_toggle_source()) {
+                ui_invalidate_row_cache();
                 refresh_search(st);
+                return DIRTY_ALL;
             }
-            break;
+            return DIRTY_NONE;
         case KEY_CTRL_SHIFT:
             st->alpha_lock = !st->alpha_lock;
-            break;
+            return DIRTY_NONE;
     }
+    return DIRTY_NONE;
 }
 
-static void handle_detail_key(AppState *st, int key) {
+static DirtyMode handle_detail_key(AppState *st, int key) {
     uint32_t total = dict_count();
+    int had_msg = (st->status_msg[0] != '\0');
     st->status_msg[0] = '\0';
+
+    int max_scroll = st->detail_total_lines - 6;
+    if (max_scroll < 0) max_scroll = 0;
+
     switch (key) {
         case KEY_CTRL_UP:
-            if (st->detail_scroll > 0) st->detail_scroll--;
-            break;
+            if (st->detail_scroll <= 0) return had_msg ? DIRTY_DETAIL_BODY : DIRTY_NONE;
+            st->detail_scroll--;
+            return DIRTY_DETAIL_BODY;
         case KEY_CTRL_DOWN:
+            if (st->detail_scroll >= max_scroll) return had_msg ? DIRTY_DETAIL_BODY : DIRTY_NONE;
             st->detail_scroll++;
-            if (st->detail_scroll > 24) st->detail_scroll = 24;
-            break;
+            return DIRTY_DETAIL_BODY;
         case KEY_CTRL_LEFT:
         case KEY_CTRL_F1:
-            if (st->cur_idx > 0) open_detail(st, st->cur_idx - 1, st->prev_view);
-            break;
+            if (st->cur_idx > 0) {
+                open_detail(st, st->cur_idx - 1, st->prev_view);
+                return DIRTY_ALL;
+            }
+            return had_msg ? DIRTY_DETAIL_BODY : DIRTY_NONE;
         case KEY_CTRL_RIGHT:
         case KEY_CTRL_F2:
-            if (total > 0 && st->cur_idx + 1 < total) open_detail(st, st->cur_idx + 1, st->prev_view);
-            break;
+            if (total > 0 && st->cur_idx + 1 < total) {
+                open_detail(st, st->cur_idx + 1, st->prev_view);
+                return DIRTY_ALL;
+            }
+            return had_msg ? DIRTY_DETAIL_BODY : DIRTY_NONE;
         case KEY_CTRL_F3:
             toggle_bookmark(st, st->cur_entry.word);
-            break;
+            return DIRTY_ALL;
         case KEY_CTRL_F4:
-            if (total > 0) open_detail(st, rng_next(st) % total, st->prev_view);
-            break;
+            if (total > 0) {
+                open_detail(st, rng_next(st) % total, st->prev_view);
+                return DIRTY_ALL;
+            }
+            return DIRTY_NONE;
         case KEY_CTRL_F5:
             st->dark_mode = !st->dark_mode;
-            break;
+            return DIRTY_ALL;
         case KEY_CTRL_F6:
         case KEY_CTRL_EXIT:
         case KEY_CTRL_AC:
             st->view = st->prev_view;
-            break;
+            return DIRTY_ALL;
     }
+    return had_msg ? DIRTY_DETAIL_BODY : DIRTY_NONE;
 }
 
-static void handle_az_key(AppState *st, int key) {
+static DirtyMode handle_az_key(AppState *st, int key, uint32_t *out_prev_sel) {
+    *out_prev_sel = (uint32_t)st->az_sel;
     switch (key) {
-        case KEY_CTRL_LEFT:  if (st->az_sel > 0) st->az_sel--; break;
-        case KEY_CTRL_RIGHT: if (st->az_sel < 25) st->az_sel++; break;
-        case KEY_CTRL_UP:    if (st->az_sel >= 7) st->az_sel -= 7; break;
-        case KEY_CTRL_DOWN:  if (st->az_sel + 7 < 26) st->az_sel += 7; break;
+        case KEY_CTRL_LEFT:
+            if (st->az_sel > 0) { st->az_sel--; return DIRTY_AZ_PAIR; }
+            return DIRTY_NONE;
+        case KEY_CTRL_RIGHT:
+            if (st->az_sel < 25) { st->az_sel++; return DIRTY_AZ_PAIR; }
+            return DIRTY_NONE;
+        case KEY_CTRL_UP:
+            if (st->az_sel >= 7) { st->az_sel -= 7; return DIRTY_AZ_PAIR; }
+            return DIRTY_NONE;
+        case KEY_CTRL_DOWN:
+            if (st->az_sel + 7 < 26) { st->az_sel += 7; return DIRTY_AZ_PAIR; }
+            return DIRTY_NONE;
         case KEY_CTRL_EXE:
         case KEY_CTRL_F1:
             st->query[0] = (char)('a' + st->az_sel);
@@ -327,40 +365,50 @@ static void handle_az_key(AppState *st, int key) {
             st->query_len = 1;
             refresh_search(st);
             st->view = VIEW_SEARCH;
-            break;
-        case KEY_CTRL_F5: st->dark_mode = !st->dark_mode; break;
+            return DIRTY_ALL;
+        case KEY_CTRL_F5:
+            st->dark_mode = !st->dark_mode;
+            return DIRTY_ALL;
         case KEY_CTRL_F6:
         case KEY_CTRL_EXIT:
             st->view = VIEW_SEARCH;
-            break;
+            return DIRTY_ALL;
     }
+    return DIRTY_NONE;
 }
 
-static void handle_bookmarks_key(AppState *st, int key) {
+static DirtyMode handle_bookmarks_key(AppState *st, int key, uint32_t *out_prev_sel) {
+    *out_prev_sel = (uint32_t)st->bm_sel;
+    int old_top = st->bm_scroll;
     switch (key) {
         case KEY_CTRL_UP:
-            if (st->bm_sel > 0) {
-                st->bm_sel--;
+            if (st->bm_sel <= 0) return DIRTY_NONE;
+            st->bm_sel--;
+            {
                 uint32_t s = (uint32_t)st->bm_scroll;
                 ensure_list_scroll((uint32_t)st->bm_sel, &s, (uint32_t)st->bm_count, LIST_ROWS);
                 st->bm_scroll = (int)s;
             }
-            break;
+            return (st->bm_scroll == old_top) ? DIRTY_ROW_PAIR : DIRTY_ALL;
         case KEY_CTRL_DOWN:
-            if (st->bm_sel + 1 < st->bm_count) {
-                st->bm_sel++;
+            if (st->bm_sel + 1 >= st->bm_count) return DIRTY_NONE;
+            st->bm_sel++;
+            {
                 uint32_t s = (uint32_t)st->bm_scroll;
                 ensure_list_scroll((uint32_t)st->bm_sel, &s, (uint32_t)st->bm_count, LIST_ROWS);
                 st->bm_scroll = (int)s;
             }
-            break;
+            return (st->bm_scroll == old_top) ? DIRTY_ROW_PAIR : DIRTY_ALL;
         case KEY_CTRL_EXE:
         case KEY_CTRL_F1:
             if (st->bm_count > 0) {
                 uint32_t idx = 0;
-                if (dict_find_exact(st->bookmarks[st->bm_sel], &idx)) open_detail(st, idx, VIEW_BOOKMARKS);
+                if (dict_find_exact(st->bookmarks[st->bm_sel], &idx)) {
+                    open_detail(st, idx, VIEW_BOOKMARKS);
+                    return DIRTY_ALL;
+                }
             }
-            break;
+            return DIRTY_NONE;
         case KEY_CTRL_F2:
         case KEY_CTRL_DEL:
             if (st->bm_count > 0) {
@@ -368,78 +416,101 @@ static void handle_bookmarks_key(AppState *st, int key) {
                 uint32_t s = (uint32_t)st->bm_scroll;
                 ensure_list_scroll((uint32_t)st->bm_sel, &s, (uint32_t)st->bm_count, LIST_ROWS);
                 st->bm_scroll = (int)s;
+                return DIRTY_ALL;
             }
-            break;
-        case KEY_CTRL_F5: st->dark_mode = !st->dark_mode; break;
+            return DIRTY_NONE;
+        case KEY_CTRL_F5:
+            st->dark_mode = !st->dark_mode;
+            return DIRTY_ALL;
         case KEY_CTRL_F6:
         case KEY_CTRL_EXIT:
             st->view = VIEW_SEARCH;
-            break;
+            return DIRTY_ALL;
     }
+    return DIRTY_NONE;
 }
 
-static void handle_history_key(AppState *st, int key) {
+static DirtyMode handle_history_key(AppState *st, int key, uint32_t *out_prev_sel) {
+    *out_prev_sel = (uint32_t)st->hist_sel;
+    int old_top = st->hist_scroll;
     switch (key) {
         case KEY_CTRL_UP:
-            if (st->hist_sel > 0) {
-                st->hist_sel--;
+            if (st->hist_sel <= 0) return DIRTY_NONE;
+            st->hist_sel--;
+            {
                 uint32_t s = (uint32_t)st->hist_scroll;
                 ensure_list_scroll((uint32_t)st->hist_sel, &s, (uint32_t)st->hist_count, LIST_ROWS);
                 st->hist_scroll = (int)s;
             }
-            break;
+            return (st->hist_scroll == old_top) ? DIRTY_ROW_PAIR : DIRTY_ALL;
         case KEY_CTRL_DOWN:
-            if (st->hist_sel + 1 < st->hist_count) {
-                st->hist_sel++;
+            if (st->hist_sel + 1 >= st->hist_count) return DIRTY_NONE;
+            st->hist_sel++;
+            {
                 uint32_t s = (uint32_t)st->hist_scroll;
                 ensure_list_scroll((uint32_t)st->hist_sel, &s, (uint32_t)st->hist_count, LIST_ROWS);
                 st->hist_scroll = (int)s;
             }
-            break;
+            return (st->hist_scroll == old_top) ? DIRTY_ROW_PAIR : DIRTY_ALL;
         case KEY_CTRL_EXE:
         case KEY_CTRL_F1:
             if (st->hist_count > 0) {
                 uint32_t idx = 0;
-                if (dict_find_exact(st->history[st->hist_sel], &idx)) open_detail(st, idx, VIEW_HISTORY);
+                if (dict_find_exact(st->history[st->hist_sel], &idx)) {
+                    open_detail(st, idx, VIEW_HISTORY);
+                    return DIRTY_ALL;
+                }
             }
-            break;
+            return DIRTY_NONE;
         case KEY_CTRL_F2:
         case KEY_CTRL_DEL:
+            if (st->hist_count == 0) return DIRTY_NONE;
             st->hist_count = 0;
             st->hist_sel = 0;
             st->hist_scroll = 0;
-            break;
-        case KEY_CTRL_F5: st->dark_mode = !st->dark_mode; break;
+            ui_invalidate_row_cache();
+            return DIRTY_ALL;
+        case KEY_CTRL_F5:
+            st->dark_mode = !st->dark_mode;
+            return DIRTY_ALL;
         case KEY_CTRL_F6:
         case KEY_CTRL_EXIT:
             st->view = VIEW_SEARCH;
-            break;
+            return DIRTY_ALL;
     }
+    return DIRTY_NONE;
 }
 
-static void handle_quiz_key(AppState *st, int key) {
+static DirtyMode handle_quiz_key(AppState *st, int key) {
     switch (key) {
         case KEY_CTRL_EXE:
         case KEY_CTRL_F1:
+            if (!st->quiz_entry.word[0]) return DIRTY_NONE;
             st->quiz_revealed = !st->quiz_revealed;
-            break;
+            return DIRTY_QUIZ_BODY;
         case KEY_CTRL_RIGHT:
         case KEY_CTRL_F2:
             pick_quiz_word(st);
-            break;
+            return DIRTY_ALL;
         case KEY_CTRL_F3:
-            if (st->quiz_entry.word[0]) toggle_bookmark(st, st->quiz_entry.word);
-            break;
+            if (st->quiz_entry.word[0]) {
+                toggle_bookmark(st, st->quiz_entry.word);
+                return DIRTY_ALL;
+            }
+            return DIRTY_NONE;
         case KEY_CTRL_F4:
             st->quiz_starred_only = !st->quiz_starred_only;
             pick_quiz_word(st);
-            break;
-        case KEY_CTRL_F5: st->dark_mode = !st->dark_mode; break;
+            return DIRTY_ALL;
+        case KEY_CTRL_F5:
+            st->dark_mode = !st->dark_mode;
+            return DIRTY_ALL;
         case KEY_CTRL_F6:
         case KEY_CTRL_EXIT:
             st->view = VIEW_SEARCH;
-            break;
+            return DIRTY_ALL;
     }
+    return DIRTY_NONE;
 }
 
 int main(void) {
@@ -459,18 +530,24 @@ int main(void) {
     refresh_search(&g_state);
 
     int key;
+    DirtyMode dirty = DIRTY_ALL;
+    uint32_t prev_sel = 0;
+
     while (1) {
-        ui_render(&g_state);
+        if (dirty != DIRTY_NONE) {
+            ui_render_dirty(&g_state, dirty, prev_sel);
+        }
         apply_alpha_mode(&g_state);
         GetKey(&key);
 
+        prev_sel = g_state.sel_idx;
         switch (g_state.view) {
-            case VIEW_SEARCH:    handle_search_key(&g_state, key);    break;
-            case VIEW_DETAIL:    handle_detail_key(&g_state, key);    break;
-            case VIEW_AZ_JUMP:   handle_az_key(&g_state, key);        break;
-            case VIEW_BOOKMARKS: handle_bookmarks_key(&g_state, key); break;
-            case VIEW_HISTORY:   handle_history_key(&g_state, key);   break;
-            case VIEW_QUIZ:      handle_quiz_key(&g_state, key);      break;
+            case VIEW_SEARCH:    dirty = handle_search_key(&g_state, key, &prev_sel);    break;
+            case VIEW_DETAIL:    dirty = handle_detail_key(&g_state, key);               break;
+            case VIEW_AZ_JUMP:   dirty = handle_az_key(&g_state, key, &prev_sel);        break;
+            case VIEW_BOOKMARKS: dirty = handle_bookmarks_key(&g_state, key, &prev_sel); break;
+            case VIEW_HISTORY:   dirty = handle_history_key(&g_state, key, &prev_sel);   break;
+            case VIEW_QUIZ:      dirty = handle_quiz_key(&g_state, key);                 break;
         }
     }
     return 0;
