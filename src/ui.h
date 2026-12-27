@@ -33,14 +33,14 @@ typedef enum {
     DIRTY_LIST,        /* Search input pos + candidate list + scrollbar */
     DIRTY_ROW_PAIR,    /* Only old & new selected row + pos indicator */
     DIRTY_DETAIL_BODY, /* Only scrollable definition body + scrollbar */
-    DIRTY_AZ_PAIR      /* Only old & new A-Z tile */
+    DIRTY_AZ_PAIR,     /* Only old & new A-Z tile */
+    DIRTY_HEADER       /* Refresh custom y=0..23 header stripe if OS touched it */
 } DirtyMode;
 
 typedef struct {
     AppView     view;
     AppView     prev_view;
     SearchMode  search_mode;
-    int         dark_mode;
     int         alpha_lock;
 
     /* Search state (word idx in EN, py idx in PY, phrase idx in PHRASE) */

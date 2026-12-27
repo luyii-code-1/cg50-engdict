@@ -179,13 +179,21 @@ static void open_phrase_detail(AppState *st, uint32_t pidx, AppView from_view) {
     st->view = VIEW_DETAIL;
 }
 
+static void suppress_os_status_area(void) {
+    /* Clear all OS status flags AND disable status bar so OS never overwrites y=0..23 */
+    DefineStatusAreaFlags(DSA_CLEAR, 0, 0, 0);
+    EnableStatusArea(3);
+}
+
 static void apply_alpha_mode(const AppState *st) {
     SetSetupSetting((unsigned int)0x14, (st->view == VIEW_SEARCH && st->alpha_lock) ? 0x88 : 0x00);
 }
 
 static void quit_handler(void) {
     SetSetupSetting((unsigned int)0x14, 0x00);
+    DefineStatusAreaFlags(DSA_SETDEFAULT, 0, 0, 0);
     EnableStatusArea(0);
+    FrameColor(0, 0);
     dict_close();
 }
 
@@ -350,8 +358,12 @@ static DirtyMode handle_search_key(AppState *st, int key, uint32_t *out_prev_sel
             st->view = VIEW_HISTORY;
             return DIRTY_ALL;
         case KEY_CTRL_F6:
-            st->dark_mode = !st->dark_mode;
-            return DIRTY_ALL;
+            if (st->query_len == 0 && st->sel_idx == 0 && !st->lemma.found) return DIRTY_NONE;
+            st->query_len = 0;
+            st->query[0] = '\0';
+            ui_render_dirty(st, DIRTY_INPUT, old_sel);
+            refresh_search(st);
+            return DIRTY_LIST;
         case KEY_CTRL_OPTN:
             if (dict_toggle_source()) {
                 ui_invalidate_row_cache();
@@ -361,7 +373,9 @@ static DirtyMode handle_search_key(AppState *st, int key, uint32_t *out_prev_sel
             return DIRTY_NONE;
         case KEY_CTRL_SHIFT:
             st->alpha_lock = !st->alpha_lock;
-            return DIRTY_NONE;
+            return DIRTY_HEADER;
+        case KEY_CTRL_ALPHA:
+            return DIRTY_HEADER;
     }
     return DIRTY_NONE;
 }
@@ -422,8 +436,20 @@ static DirtyMode handle_detail_key(AppState *st, int key) {
             }
             return had_msg ? DIRTY_DETAIL_BODY : DIRTY_NONE;
         case KEY_CTRL_F5:
-            st->dark_mode = !st->dark_mode;
-            return DIRTY_ALL;
+            if (dict_toggle_source()) {
+                ui_invalidate_row_cache();
+                if (!st->cur_is_phrase) {
+                    uint32_t new_idx = 0;
+                    if (dict_find_exact(st->cur_entry.word, &new_idx)) {
+                        open_detail(st, new_idx, st->prev_view);
+                    } else {
+                        refresh_search(st);
+                        st->view = VIEW_SEARCH;
+                    }
+                }
+                return DIRTY_ALL;
+            }
+            return DIRTY_NONE;
         case KEY_CTRL_F6:
         case KEY_CTRL_EXIT:
         case KEY_CTRL_AC:
@@ -455,9 +481,6 @@ static DirtyMode handle_az_key(AppState *st, int key, uint32_t *out_prev_sel) {
             st->query_len = 1;
             refresh_search(st);
             st->view = VIEW_SEARCH;
-            return DIRTY_ALL;
-        case KEY_CTRL_F5:
-            st->dark_mode = !st->dark_mode;
             return DIRTY_ALL;
         case KEY_CTRL_F6:
         case KEY_CTRL_EXIT:
@@ -509,9 +532,6 @@ static DirtyMode handle_bookmarks_key(AppState *st, int key, uint32_t *out_prev_
                 return DIRTY_ALL;
             }
             return DIRTY_NONE;
-        case KEY_CTRL_F5:
-            st->dark_mode = !st->dark_mode;
-            return DIRTY_ALL;
         case KEY_CTRL_F6:
         case KEY_CTRL_EXIT:
             st->view = VIEW_SEARCH;
@@ -560,9 +580,6 @@ static DirtyMode handle_history_key(AppState *st, int key, uint32_t *out_prev_se
             st->hist_scroll = 0;
             ui_invalidate_row_cache();
             return DIRTY_ALL;
-        case KEY_CTRL_F5:
-            st->dark_mode = !st->dark_mode;
-            return DIRTY_ALL;
         case KEY_CTRL_F6:
         case KEY_CTRL_EXIT:
             st->view = VIEW_SEARCH;
@@ -573,7 +590,7 @@ static DirtyMode handle_history_key(AppState *st, int key, uint32_t *out_prev_se
 
 int main(void) {
     Bdisp_EnableColor(1);
-    EnableStatusArea(3);
+    suppress_os_status_area();
     SetQuitHandler(quit_handler);
 
     memset(&g_state, 0, sizeof(g_state));
@@ -592,10 +609,12 @@ int main(void) {
 
     while (1) {
         if (dirty != DIRTY_NONE) {
+            suppress_os_status_area();
             ui_render_dirty(&g_state, dirty, prev_sel);
         }
         apply_alpha_mode(&g_state);
         GetKey(&key);
+        suppress_os_status_area();
 
         prev_sel = g_state.sel_idx;
         switch (g_state.view) {
