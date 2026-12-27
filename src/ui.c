@@ -7,35 +7,35 @@
 #define RGB565(r, g, b) ((uint16_t)((((r) & 0xF8) << 8) | (((g) & 0xFC) << 3) | (((b) & 0xF8) >> 3)))
 
 /*
- * Ant Design v5 Light Design Tokens (mapped cleanly to 16-bit RGB565)
- * Reference: https://ant.design/docs/spec/colors
+ * Ant Design v5 High-Contrast Light Tokens (tuned for fx-CG50 TFT LCD)
+ * Deeper text, slate borders, stronger tints & richer accent shades.
  */
-#define ANT_BG_LAYOUT      RGB565(245, 245, 245) /* #F5F5F5 */
-#define ANT_BG_CONTAINER   RGB565(255, 255, 255) /* #FFFFFF */
-#define ANT_BG_SUBTLE      RGB565(250, 250, 250) /* #FAFAFA */
-#define ANT_BORDER         RGB565(217, 217, 217) /* #D9D9D9 */
-#define ANT_BORDER_SPLIT   RGB565(240, 240, 240) /* #F0F0F0 */
-#define ANT_SHADOW         RGB565(232, 232, 232) /* #E8E8E8 */
+#define ANT_BG_LAYOUT      RGB565(228, 233, 240) /* #E4E9F0 cool gray canvas */
+#define ANT_BG_CONTAINER   RGB565(255, 255, 255) /* #FFFFFF pure white card */
+#define ANT_BG_SUBTLE      RGB565(238, 241, 245) /* #EEF1F5 subtle pill/tile */
+#define ANT_BORDER         RGB565(140, 149, 163) /* #8C95A3 crisp slate border */
+#define ANT_BORDER_SPLIT   RGB565(200, 208, 218) /* #C8D0DA visible hairline */
+#define ANT_SHADOW         RGB565(184, 194, 207) /* #B8C2CF crisp card shadow */
 
-#define ANT_TEXT           RGB565(31, 31, 31)    /* #1F1F1F */
-#define ANT_TEXT_SUB       RGB565(89, 89, 89)    /* #595959 */
-#define ANT_TEXT_MUTED     RGB565(140, 140, 140) /* #8C8C8C */
+#define ANT_TEXT           RGB565(0, 0, 0)       /* #000000 max-contrast black */
+#define ANT_TEXT_SUB       RGB565(38, 38, 38)    /* #262626 dark charcoal */
+#define ANT_TEXT_MUTED     RGB565(82, 89, 101)   /* #525965 readable muted slate */
 
-#define ANT_BLUE           RGB565(22, 119, 255)  /* #1677FF Daybreak Blue 6 */
-#define ANT_BLUE_BG        RGB565(230, 244, 255) /* #E6F4FF Blue 1 */
-#define ANT_BLUE_BORDER    RGB565(145, 202, 255) /* #91CAFF Blue 3 */
-#define ANT_BLUE_TEXT      RGB565(9, 88, 217)    /* #0958D9 Blue 7 */
+#define ANT_BLUE           RGB565(9, 88, 217)    /* #0958D9 Daybreak Blue 7 */
+#define ANT_BLUE_BG        RGB565(207, 229, 255) /* #CFE5FF clear blue tint */
+#define ANT_BLUE_BORDER    RGB565(64, 150, 255)  /* #4096FF Blue 5 */
+#define ANT_BLUE_TEXT      RGB565(0, 62, 179)    /* #003EB3 Blue 8 */
 
-#define ANT_GREEN          RGB565(56, 158, 13)   /* #389E0D Polar Green 7 */
-#define ANT_GREEN_BG       RGB565(246, 255, 237) /* #F6FFED Green 1 */
-#define ANT_GREEN_BORDER   RGB565(183, 235, 143) /* #B7EB8F Green 3 */
+#define ANT_GREEN          RGB565(35, 120, 4)    /* #237804 Polar Green 8 */
+#define ANT_GREEN_BG       RGB565(217, 247, 190) /* #D9F7BE Green 2 */
+#define ANT_GREEN_BORDER   RGB565(82, 196, 26)   /* #52C41A Green 6 */
 
-#define ANT_PURPLE         RGB565(114, 46, 209)  /* #722ED1 Golden Purple 6 */
-#define ANT_PURPLE_BG      RGB565(249, 240, 255) /* #F9F0FF Purple 1 */
-#define ANT_PURPLE_BORDER  RGB565(211, 173, 247) /* #D3ADF7 Purple 3 */
+#define ANT_PURPLE         RGB565(83, 29, 171)   /* #531DAB Golden Purple 8 */
+#define ANT_PURPLE_BG      RGB565(239, 219, 255) /* #EFDBFF Purple 2 */
+#define ANT_PURPLE_BORDER  RGB565(146, 84, 222)  /* #9254DE Purple 5 */
 
-#define ANT_ORANGE         RGB565(212, 107, 8)   /* #D46B08 Sunset Orange 7 */
-#define ANT_GOLD           RGB565(250, 173, 20)  /* #FAAD14 Calendula Gold 6 */
+#define ANT_ORANGE         RGB565(173, 78, 0)    /* #AD4E00 Sunset Orange 8 */
+#define ANT_GOLD           RGB565(212, 136, 6)   /* #D48806 Calendula Gold 7 */
 
 typedef struct {
     char    word[DICT_MAX_WORD];
@@ -384,7 +384,7 @@ static void draw_lemma_banner(const AppState *st) {
     uint16_t bg = is_sel ? ANT_GREEN_BG : ANT_BG_SUBTLE;
 
     fb_fill_rect(7, ry, 364, row_h, bg);
-    fb_fill_rect(7, ry + 2, 3, row_h - 4, ANT_GREEN);
+    fb_fill_rect(7, ry + 1, 4, row_h - 2, ANT_GREEN);
 
     int bw = font_measure_utf8("原形") + 8;
     fb_pill(14, ry + 2, bw, 15, ANT_GREEN, ANT_GREEN, bg);
@@ -419,7 +419,7 @@ static void draw_search_row(const AppState *st, int r) {
     if (!cr->valid) return;
 
     if (is_sel) {
-        fb_fill_rect(7, ry + 2, 3, row_h - 4, acc);
+        fb_fill_rect(7, ry + 1, 4, row_h - 2, acc);
     } else if (r > 0) {
         fb_hline(14, ry, 350, ANT_BORDER_SPLIT);
     }
@@ -633,7 +633,7 @@ static void draw_wordlist_row(int r, int sel_row) {
     fb_fill_rect(7, ry, 364, row_h, bg);
     if (!cr->valid) return;
     if (is_sel) {
-        fb_fill_rect(7, ry + 2, 3, row_h - 4, ANT_BLUE);
+        fb_fill_rect(7, ry + 1, 4, row_h - 2, ANT_BLUE);
     } else if (r > 0) {
         fb_hline(14, ry, 350, ANT_BORDER_SPLIT);
     }
