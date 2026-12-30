@@ -275,7 +275,24 @@ static void suppress_os_status_area(void) {
 }
 
 static void apply_alpha_mode(const AppState *st) {
-    SetSetupSetting((unsigned int)0x14, (st->view == VIEW_SEARCH && st->alpha_lock) ? 0x88 : 0x00);
+    /*
+     * Keep OS setup 0x14 at 0x00 (normal mode) instead of forcing 0x88 alpha-lock!
+     * We decode raw physical letter keys directly in key_to_search_char(), so
+     * SHIFT and SHIFT+AC/ON (PowerOff) work natively without fighting the OS.
+     */
+    (void)st;
+    SetSetupSetting((unsigned int)0x14, 0x00);
+}
+
+static void do_power_off(AppState *st) {
+    st->power_confirm = 0;
+    SetSetupSetting((unsigned int)0x14, 0x00);
+    DefineStatusAreaFlags(DSA_SETDEFAULT, 0, 0, 0);
+    EnableStatusArea(0);
+    PowerOff(1);
+    /* Resumes here when powered back on */
+    suppress_os_status_area();
+    SetSetupSetting((unsigned int)0x14, 0x00);
 }
 
 static void quit_handler(void) {
@@ -287,11 +304,42 @@ static void quit_handler(void) {
 }
 
 static int key_to_search_char(int key) {
+    /* Already translated alpha keys (if user pressed ALPHA) */
     if (key >= KEY_CHAR_A && key <= KEY_CHAR_Z) return key + 32;
     if (key >= KEY_CHAR_LOWER_A && key <= KEY_CHAR_LOWER_Z) return key;
     if (key == KEY_CHAR_SPACE) return ' ';
-    if (key == KEY_CHAR_MINUS || key == KEY_CHAR_PMINUS || key == KEY_ALPHA_MINUS) return '-';
-    if (key == KEY_CHAR_DP) return '.';
+    if (key == KEY_CHAR_PMINUS || key == KEY_ALPHA_MINUS) return '-';
+
+    /* Direct fx-CG50 physical key -> lowercase letter mapping (matches red legends!) */
+    switch (key) {
+        case KEY_CTRL_XTT:    return 'a'; /* X,θ,T */
+        case KEY_CHAR_LOG:    return 'b'; /* log */
+        case KEY_CHAR_LN:     return 'c'; /* ln */
+        case KEY_CHAR_SIN:    return 'd'; /* sin */
+        case KEY_CHAR_COS:    return 'e'; /* cos */
+        case KEY_CHAR_TAN:    return 'f'; /* tan */
+        case KEY_CHAR_FRAC:   return 'g'; /* a b/c */
+        case KEY_CTRL_FD:     return 'h'; /* F<->D */
+        case KEY_CHAR_LPAR:   return 'i'; /* ( */
+        case KEY_CHAR_RPAR:   return 'j'; /* ) */
+        case KEY_CHAR_COMMA:  return 'k'; /* , */
+        case KEY_CHAR_STORE:  return 'l'; /* -> */
+        case KEY_CHAR_7:      return 'm'; /* 7 */
+        case KEY_CHAR_8:      return 'n'; /* 8 */
+        case KEY_CHAR_9:      return 'o'; /* 9 */
+        case KEY_CHAR_4:      return 'p'; /* 4 */
+        case KEY_CHAR_5:      return 'q'; /* 5 */
+        case KEY_CHAR_6:      return 'r'; /* 6 */
+        case KEY_CHAR_MULT:   return 's'; /* x */
+        case KEY_CHAR_DIV:    return 't'; /* / */
+        case KEY_CHAR_1:      return 'u'; /* 1 */
+        case KEY_CHAR_2:      return 'v'; /* 2 */
+        case KEY_CHAR_3:      return 'w'; /* 3 */
+        case KEY_CHAR_PLUS:   return 'x'; /* + */
+        case KEY_CHAR_MINUS:  return 'y'; /* - */
+        case KEY_CHAR_0:      return 'z'; /* 0 */
+        case KEY_CHAR_DP:     return ' '; /* . (SPACE legend) */
+    }
     return 0;
 }
 
@@ -315,11 +363,16 @@ static DirtyMode handle_search_key(AppState *st, int key, uint32_t *out_prev_sel
 
     clamp_cursor(st);
 
+    int had_pwr = st->power_confirm;
+    if (key != KEY_CTRL_F6) {
+        st->power_confirm = 0;
+    }
+
     int ch = key_to_search_char(key);
     if (ch) {
-        if (st->query_len >= MAX_QUERY) return DIRTY_NONE;
+        if (st->query_len >= MAX_QUERY) return had_pwr ? DIRTY_ALL : DIRTY_NONE;
         /* Ignore leading spaces */
-        if (ch == ' ' && st->query_cursor == 0) return DIRTY_NONE;
+        if (ch == ' ' && st->query_cursor == 0) return had_pwr ? DIRTY_ALL : DIRTY_NONE;
         for (int i = st->query_len; i >= st->query_cursor; i--) {
             st->query[i + 1] = st->query[i];
         }
@@ -334,6 +387,10 @@ static DirtyMode handle_search_key(AppState *st, int key, uint32_t *out_prev_sel
             return DIRTY_ALL;
         }
 
+        if (had_pwr) {
+            refresh_search(st);
+            return DIRTY_ALL;
+        }
         ui_render_dirty(st, DIRTY_INPUT, old_sel);
         refresh_search(st);
         return (st->fuzzy_active || old_fuz_active ||
@@ -345,20 +402,24 @@ static DirtyMode handle_search_key(AppState *st, int key, uint32_t *out_prev_sel
 
     switch (key) {
         case KEY_CTRL_LEFT:
-            if (st->query_cursor <= 0) return DIRTY_NONE;
+            if (st->query_cursor <= 0) return had_pwr ? DIRTY_ALL : DIRTY_NONE;
             st->query_cursor--;
-            return DIRTY_INPUT;
+            return had_pwr ? DIRTY_ALL : DIRTY_INPUT;
         case KEY_CTRL_RIGHT:
-            if (st->query_cursor >= st->query_len) return DIRTY_NONE;
+            if (st->query_cursor >= st->query_len) return had_pwr ? DIRTY_ALL : DIRTY_NONE;
             st->query_cursor++;
-            return DIRTY_INPUT;
+            return had_pwr ? DIRTY_ALL : DIRTY_INPUT;
         case KEY_CTRL_DEL:
-            if (st->query_cursor == 0) return DIRTY_NONE;
+            if (st->query_cursor == 0) return had_pwr ? DIRTY_ALL : DIRTY_NONE;
             for (int i = st->query_cursor - 1; i < st->query_len; i++) {
                 st->query[i] = st->query[i + 1];
             }
             st->query_cursor--;
             st->query_len--;
+            if (had_pwr) {
+                refresh_search(st);
+                return DIRTY_ALL;
+            }
             ui_render_dirty(st, DIRTY_INPUT, old_sel);
             refresh_search(st);
             return (st->fuzzy_active || old_fuz_active ||
@@ -367,13 +428,14 @@ static DirtyMode handle_search_key(AppState *st, int key, uint32_t *out_prev_sel
                     st->lemma_focused != old_lfocus)
                        ? DIRTY_LIST : DIRTY_NONE;
         case KEY_CTRL_AC:
-            if (st->query_len == 0 && st->sel_idx == 0 && !st->lemma.found) return DIRTY_NONE;
+            if (st->query_len == 0 && st->sel_idx == 0 && !st->lemma.found) {
+                return had_pwr ? DIRTY_ALL : DIRTY_NONE;
+            }
             st->query_len = 0;
             st->query_cursor = 0;
             st->query[0] = '\0';
-            ui_render_dirty(st, DIRTY_INPUT, old_sel);
             refresh_search(st);
-            return DIRTY_LIST;
+            return DIRTY_ALL;
         case KEY_CTRL_F1:
             st->search_mode = (st->search_mode == SEARCH_PY) ? SEARCH_EN : SEARCH_PY;
             st->query_len = 0;
@@ -403,38 +465,40 @@ static DirtyMode handle_search_key(AppState *st, int key, uint32_t *out_prev_sel
             refresh_search(st);
             return DIRTY_ALL;
         case KEY_CTRL_UP:
-            if (st->lemma_focused) return DIRTY_NONE;
+            if (st->lemma_focused) return had_pwr ? DIRTY_ALL : DIRTY_NONE;
             if (st->search_mode == SEARCH_EN && st->lemma.found && st->sel_idx == st->scroll_top) {
                 st->lemma_focused = 1;
-                return DIRTY_ROW_PAIR;
+                return had_pwr ? DIRTY_ALL : DIRTY_ROW_PAIR;
             }
-            if (st->sel_idx == 0) return DIRTY_NONE;
+            if (st->sel_idx == 0) return had_pwr ? DIRTY_ALL : DIRTY_NONE;
             st->sel_idx--;
             ensure_list_scroll(st->sel_idx, &st->scroll_top, total, vis);
+            if (had_pwr) return DIRTY_ALL;
             return (st->scroll_top == old_top) ? DIRTY_ROW_PAIR : DIRTY_LIST;
         case KEY_CTRL_DOWN:
             if (st->lemma_focused) {
                 st->lemma_focused = 0;
-                return DIRTY_ROW_PAIR;
+                return had_pwr ? DIRTY_ALL : DIRTY_ROW_PAIR;
             }
-            if (total == 0 || st->sel_idx + 1 >= total) return DIRTY_NONE;
+            if (total == 0 || st->sel_idx + 1 >= total) return had_pwr ? DIRTY_ALL : DIRTY_NONE;
             st->sel_idx++;
             ensure_list_scroll(st->sel_idx, &st->scroll_top, total, vis);
+            if (had_pwr) return DIRTY_ALL;
             return (st->scroll_top == old_top) ? DIRTY_ROW_PAIR : DIRTY_LIST;
         case KEY_CTRL_PAGEUP:
             st->lemma_focused = 0;
-            if (st->sel_idx == 0) return DIRTY_NONE;
+            if (st->sel_idx == 0) return had_pwr ? DIRTY_ALL : DIRTY_NONE;
             if (st->sel_idx >= vis) st->sel_idx -= vis;
             else st->sel_idx = 0;
             ensure_list_scroll(st->sel_idx, &st->scroll_top, total, vis);
-            return DIRTY_LIST;
+            return had_pwr ? DIRTY_ALL : DIRTY_LIST;
         case KEY_CTRL_PAGEDOWN:
             st->lemma_focused = 0;
-            if (total == 0 || st->sel_idx + 1 >= total) return DIRTY_NONE;
+            if (total == 0 || st->sel_idx + 1 >= total) return had_pwr ? DIRTY_ALL : DIRTY_NONE;
             if (st->sel_idx + vis < total) st->sel_idx += vis;
             else st->sel_idx = total - 1;
             ensure_list_scroll(st->sel_idx, &st->scroll_top, total, vis);
-            return DIRTY_LIST;
+            return had_pwr ? DIRTY_ALL : DIRTY_LIST;
         case KEY_CTRL_EXE:
             if (st->search_mode == SEARCH_EN && st->lemma.found && st->lemma_focused) {
                 open_detail(st, st->lemma.base_idx, VIEW_SEARCH);
@@ -462,7 +526,7 @@ static DirtyMode handle_search_key(AppState *st, int key, uint32_t *out_prev_sel
                 open_detail(st, st->sel_idx, VIEW_SEARCH);
                 return DIRTY_ALL;
             }
-            return DIRTY_NONE;
+            return had_pwr ? DIRTY_ALL : DIRTY_NONE;
         case KEY_CTRL_F3:
             if (st->search_mode == SEARCH_PY) {
                 st->fuzzy_py = !st->fuzzy_py;
@@ -486,27 +550,44 @@ static DirtyMode handle_search_key(AppState *st, int key, uint32_t *out_prev_sel
             st->view = VIEW_HISTORY;
             return DIRTY_ALL;
         case KEY_CTRL_F6:
-            if (st->query_len == 0 && st->sel_idx == 0 && !st->lemma.found) return DIRTY_NONE;
+            if (st->query_len == 0) {
+                if (st->power_confirm) {
+                    do_power_off(st);
+                    return DIRTY_ALL;
+                }
+                st->power_confirm = 1;
+                return DIRTY_ALL;
+            }
+            st->power_confirm = 0;
             st->query_len = 0;
             st->query_cursor = 0;
             st->query[0] = '\0';
-            ui_render_dirty(st, DIRTY_INPUT, old_sel);
             refresh_search(st);
-            return DIRTY_LIST;
+            return DIRTY_ALL;
+        case KEY_CTRL_QUIT:
+            do_power_off(st);
+            return DIRTY_ALL;
         case KEY_CTRL_OPTN:
             if (dict_toggle_source()) {
                 ui_invalidate_row_cache();
                 refresh_search(st);
                 return DIRTY_ALL;
             }
-            return DIRTY_NONE;
+            return had_pwr ? DIRTY_ALL : DIRTY_NONE;
         case KEY_CTRL_SHIFT:
-            st->alpha_lock = !st->alpha_lock;
-            return DIRTY_HEADER;
         case KEY_CTRL_ALPHA:
-            return DIRTY_HEADER;
+        case KEY_CTRL_SETUP:
+        case KEY_CTRL_CAPTURE:
+        case KEY_CTRL_CLIP:
+        case KEY_CTRL_PASTE:
+        case KEY_CTRL_CATALOG:
+        case KEY_CTRL_FORMAT:
+        case KEY_CTRL_INS:
+        case KEY_CTRL_PRGM:
+            /* Safely absorb stray SHIFT/ALPHA modifier combos and heal header if OS touched y=0..23 */
+            return had_pwr ? DIRTY_ALL : DIRTY_HEADER;
     }
-    return DIRTY_NONE;
+    return had_pwr ? DIRTY_ALL : DIRTY_NONE;
 }
 
 static DirtyMode handle_detail_key(AppState *st, int key) {
@@ -747,6 +828,12 @@ int main(void) {
         apply_alpha_mode(&g_state);
         GetKey(&key);
         suppress_os_status_area();
+
+        if (key == KEY_CTRL_QUIT) {
+            do_power_off(&g_state);
+            dirty = DIRTY_ALL;
+            continue;
+        }
 
         prev_sel = g_state.sel_idx;
         switch (g_state.view) {

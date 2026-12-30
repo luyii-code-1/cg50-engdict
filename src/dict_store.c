@@ -62,10 +62,10 @@ static uint32_t g_ext_py_keys_off = 0;
 static uint32_t g_ext_py_tbl_off = 0;
 
 /* In-RAM accelerated indexes (eliminates ~90% of flash Bfile_ReadFile_OS syscalls!) */
-#define MAX_EXT_GLYPH_CPS  4608
-#define SPARSE_STEP        16
-#define MAX_DICT_SPARSE    96
-#define MAX_PY_SPARSE      112
+#define MAX_EXT_GLYPH_CPS  5120
+#define SPARSE_STEP        24
+#define MAX_DICT_SPARSE    96    /* covers up to 55,296 words */
+#define MAX_PY_SPARSE      128   /* covers up to 98,304 pinyin entries */
 
 static uint16_t g_ext_glyph_cps[MAX_EXT_GLYPH_CPS];
 static int      g_ext_glyph_cps_loaded = 0;

@@ -87,8 +87,9 @@ typedef struct {
     int         hist_sel;
     int         hist_scroll;
 
-    /* Toast status message */
+    /* Toast status message & power-off confirm state */
     char        status_msg[40];
+    int         power_confirm;
 } AppState;
 
 void ui_invalidate_row_cache(void);

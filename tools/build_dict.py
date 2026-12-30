@@ -24,11 +24,12 @@ KEY_PREFIX_LEN = 16
 
 MAX_WORD = 38
 MAX_PHON = 60
-MAX_ZH = 280
-MAX_EN = 220
-MAX_TAG = 22
+MAX_ZH = 220
+MAX_EN = 160
+MAX_TAG = 23
 
-TAG_ORDER = ("ox", "zk", "gk", "cet4", "cet6", "ky", "ielts", "toefl", "gre")
+# Prioritize domestic exam tags ahead of 'ox' so zk/gk/ky/cet4/cet6 are never dropped
+TAG_ORDER = ("zk", "gk", "ky", "cet4", "cet6", "ielts", "toefl", "gre", "ox")
 
 
 # ---------------------------------------------------------------------------
@@ -297,7 +298,15 @@ def build_tag(row: dict) -> str:
     if row.get("oxford") == "1":
         tags.add("ox")
     ordered = [t for t in TAG_ORDER if t in tags]
-    return " ".join(ordered[:3])
+    out = []
+    cur_len = 0
+    for t in ordered[:4]:
+        add = len(t) + (1 if out else 0)
+        if cur_len + add > MAX_TAG:
+            break
+        out.append(t)
+        cur_len += add
+    return " ".join(out)
 
 
 def normalize_row(row: dict, keep_en: bool = True) -> dict | None:
@@ -409,6 +418,8 @@ def collect_extra_codepoints(entries: list[dict], py_pairs: list[tuple[str, int,
         "未找到匹配词条按查看详情无释义空"
         "单词释义音标标签共条第页全部仅取消删除上词下个入"
         "选择首字母快速方向键暂无查询记录已加入收藏夹满英拼"
+        "模糊近似精准容错提示开启关闭左右光标移动简全"
+        "中考高考考研四级六级雅思托福牛津扩展内置精整关机确认其他键再常见原形词组"
         "ˈˌːæɑɒɔəɜɪʊʌθðʃʒŋɾɫʔ"
     )
     for ch in ui_chars:
@@ -681,7 +692,7 @@ def main():
     parser.add_argument("--csv", required=True)
     parser.add_argument("--project", default=str(Path(__file__).resolve().parent.parent))
     parser.add_argument("--no-ext", action="store_true")
-    parser.add_argument("--ext-limit", type=int, default=30000)
+    parser.add_argument("--ext-limit", type=int, default=48000)
     args = parser.parse_args()
 
     proj = Path(args.project)
@@ -695,7 +706,14 @@ def main():
                 if e:
                     core_raw.append(e)
             if not args.no_ext and args.ext_limit > 0:
-                e2 = normalize_row(row, keep_en=True)
+                tags = set((row.get("tag") or "").split())
+                ox = 1 if row.get("oxford") == "1" else 0
+                try:
+                    coll = int(row.get("collins") or 0)
+                except ValueError:
+                    coll = 0
+                keep_en = bool(ox or (tags & {"zk", "gk", "cet4", "cet6", "ky", "ielts", "toefl", "gre"}) or coll > 0)
+                e2 = normalize_row(row, keep_en=keep_en)
                 if e2 and e2["zh"]:
                     rk = ext_rank(row)
                     k = e2["key"]

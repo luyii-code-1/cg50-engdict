@@ -35,6 +35,8 @@
 #define ANT_PURPLE_BORDER  RGB565(146, 84, 222)  /* #9254DE Purple 5 */
 
 #define ANT_ORANGE         RGB565(173, 78, 0)    /* #AD4E00 Sunset Orange 8 */
+#define ANT_ORANGE_BG      RGB565(255, 231, 186) /* #FFE7BA Orange 2 */
+#define ANT_ORANGE_BORDER  RGB565(255, 169, 64)  /* #FFA940 Orange 4 */
 #define ANT_GOLD           RGB565(212, 136, 6)   /* #D48806 Calendula Gold 7 */
 
 typedef struct {
@@ -237,8 +239,8 @@ static void draw_header(const AppState *st, const char *subtitle) {
     }
 
     /* Outlined Ant Design <Tag> for active dictionary source */
-    char badge[24];
-    sprintf(badge, "%s %lu", dict_using_ext() ? "EXT" : "CORE", (unsigned long)dict_count());
+    char badge[28];
+    sprintf(badge, "%s %lu", dict_using_ext() ? "扩展" : "内置", (unsigned long)dict_count());
     int bw = font_measure_utf8(badge) + 12;
     int bx = LCD_WIDTH_PX - bw - 6;
     fb_pill(bx, 4, bw, 16, ANT_BG_SUBTLE, ANT_BORDER, ANT_BG_CONTAINER);
@@ -462,18 +464,29 @@ static void draw_search_view(const AppState *st) {
 
     draw_scrollbar(376, ly + 3, lh - 6, (int)active_search_total(st), LIST_ROWS, (int)st->scroll_top);
 
+    if (st->power_confirm) {
+        const char *msg = "再按 F6 确认关机，其他键取消";
+        int mw = font_measure_utf8(msg) + 16;
+        int mx = (LCD_WIDTH_PX - mw) / 2;
+        fb_pill(mx, 165, mw, 21, ANT_TEXT, ANT_TEXT, ANT_BG_CONTAINER);
+        font_draw_text_bg(mx + 8, 168, mx + mw - 4, msg, ANT_BG_CONTAINER, ANT_TEXT);
+    }
+
+    const char *f6_lbl = (st->query_len > 0) ? "清空" : (st->power_confirm ? "确认" : "关机");
     const char *fkeys[6] = {
         (st->search_mode == SEARCH_PY) ? "英汉" : "拼音",
         "词组",
         (st->search_mode == SEARCH_PY) ? "模糊" : "A-Z",
         "收藏",
         "历史",
-        "清空"
+        f6_lbl
     };
-    int hi = (st->search_mode == SEARCH_PHRASE) ? 1
+    int hi = st->power_confirm ? 5
+           : (st->search_mode == SEARCH_PHRASE) ? 1
            : (st->search_mode == SEARCH_PY) ? (st->fuzzy_py ? 2 : -1)
            : -1;
-    draw_fkey_bar(fkeys, hi, mode_color(st));
+    uint16_t hi_col = st->power_confirm ? ANT_ORANGE : mode_color(st);
+    draw_fkey_bar(fkeys, hi, hi_col);
 }
 
 static void draw_detail_body(const AppState *st) {
@@ -551,6 +564,81 @@ static void draw_detail_body(const AppState *st) {
     }
 }
 
+static int map_exam_tag(const char *tok, const char **out_label,
+                        uint16_t *out_fg, uint16_t *out_bg, uint16_t *out_bd) {
+    if (strcmp(tok, "zk") == 0) {
+        *out_label = "中考"; *out_fg = ANT_BLUE_TEXT; *out_bg = ANT_BLUE_BG; *out_bd = ANT_BLUE_BORDER; return 1;
+    }
+    if (strcmp(tok, "gk") == 0) {
+        *out_label = "高考"; *out_fg = ANT_GREEN; *out_bg = ANT_GREEN_BG; *out_bd = ANT_GREEN_BORDER; return 1;
+    }
+    if (strcmp(tok, "ky") == 0) {
+        *out_label = "考研"; *out_fg = ANT_ORANGE; *out_bg = ANT_ORANGE_BG; *out_bd = ANT_ORANGE_BORDER; return 1;
+    }
+    if (strcmp(tok, "cet4") == 0) {
+        *out_label = "四级"; *out_fg = ANT_BLUE_TEXT; *out_bg = ANT_BLUE_BG; *out_bd = ANT_BLUE_BORDER; return 1;
+    }
+    if (strcmp(tok, "cet6") == 0) {
+        *out_label = "六级"; *out_fg = ANT_PURPLE; *out_bg = ANT_PURPLE_BG; *out_bd = ANT_PURPLE_BORDER; return 1;
+    }
+    if (strcmp(tok, "ielts") == 0) {
+        *out_label = "雅思"; *out_fg = ANT_PURPLE; *out_bg = ANT_PURPLE_BG; *out_bd = ANT_PURPLE_BORDER; return 1;
+    }
+    if (strcmp(tok, "toefl") == 0) {
+        *out_label = "托福"; *out_fg = ANT_BLUE_TEXT; *out_bg = ANT_BLUE_BG; *out_bd = ANT_BLUE_BORDER; return 1;
+    }
+    if (strcmp(tok, "gre") == 0) {
+        *out_label = "GRE"; *out_fg = ANT_ORANGE; *out_bg = ANT_ORANGE_BG; *out_bd = ANT_ORANGE_BORDER; return 1;
+    }
+    if (strcmp(tok, "ox") == 0) {
+        *out_label = "牛津"; *out_fg = ANT_TEXT_SUB; *out_bg = ANT_BG_SUBTLE; *out_bd = ANT_BORDER; return 1;
+    }
+    if (strcmp(tok, "phrase") == 0) {
+        *out_label = "词组"; *out_fg = ANT_PURPLE; *out_bg = ANT_PURPLE_BG; *out_bd = ANT_PURPLE_BORDER; return 1;
+    }
+    return 0;
+}
+
+static void draw_tag_pills(const char *tag_str, int right_x, int min_x, int y) {
+    if (!tag_str || !tag_str[0] || right_x <= min_x) return;
+    const char *lbls[4];
+    uint16_t fgs[4], bgs[4], bds[4];
+    int widths[4];
+    int count = 0;
+
+    const char *p = tag_str;
+    while (*p && count < 4) {
+        while (*p == ' ') p++;
+        if (!*p) break;
+        char tok[12];
+        int tl = 0;
+        while (*p && *p != ' ' && tl < (int)sizeof(tok) - 1) tok[tl++] = *p++;
+        tok[tl] = '\0';
+        while (*p && *p != ' ') p++;
+        if (map_exam_tag(tok, &lbls[count], &fgs[count], &bgs[count], &bds[count])) {
+            widths[count] = font_measure_utf8(lbls[count]) + 8;
+            count++;
+        }
+    }
+    if (count == 0) return;
+
+    /* Select as many leading pills as fit comfortably beside the headword */
+    int fit = 0;
+    int total_w = 0;
+    for (int i = 0; i < count; i++) {
+        int add = widths[i] + (fit > 0 ? 3 : 0);
+        if (right_x - (total_w + add) < min_x) break;
+        total_w += add;
+        fit++;
+    }
+    int tx = right_x - total_w;
+    for (int i = 0; i < fit; i++) {
+        fb_pill(tx, y, widths[i], 17, bgs[i], bds[i], ANT_BG_CONTAINER);
+        font_draw_text_bg(tx + 4, y + 1, tx + widths[i] - 2, lbls[i], fgs[i], bgs[i]);
+        tx += widths[i] + 3;
+    }
+}
+
 static void draw_detail_view(const AppState *st) {
     const DictEntry *e = &st->cur_entry;
     int starred = (!st->cur_is_phrase) && ui_is_bookmarked(st, e->word);
@@ -559,18 +647,10 @@ static void draw_detail_view(const AppState *st) {
     fb_hline(8, 75, 368, ANT_SHADOW);
     fb_card(6, 27, 372, 48, ANT_BG_CONTAINER, ANT_BORDER, ANT_BG_LAYOUT);
     uint16_t head_col = st->cur_is_phrase ? ANT_PURPLE : ANT_BLUE;
-    int w_end = font_draw_head_bg(14, 30, 300, e->word, head_col, ANT_BG_CONTAINER);
+    int w_end = font_draw_head_bg(14, 30, 260, e->word, head_col, ANT_BG_CONTAINER);
 
     if (e->tag[0]) {
-        uint16_t tbg = st->cur_is_phrase ? ANT_PURPLE_BG : ANT_BLUE_BG;
-        uint16_t tbd = st->cur_is_phrase ? ANT_PURPLE_BORDER : ANT_BLUE_BORDER;
-        uint16_t tfg = st->cur_is_phrase ? ANT_PURPLE : ANT_BLUE_TEXT;
-        int tw = font_measure_utf8(e->tag) + 12;
-        int tx = 370 - tw;
-        if (tx > w_end + 6) {
-            fb_pill(tx, 32, tw, 17, tbg, tbd, ANT_BG_CONTAINER);
-            font_draw_text_bg(tx + 6, 33, tx + tw - 2, e->tag, tfg, tbg);
-        }
+        draw_tag_pills(e->tag, 370, w_end + 8, 32);
     }
 
     if (!st->cur_is_phrase) {
@@ -595,7 +675,7 @@ static void draw_detail_view(const AppState *st) {
         "上词", "下词",
         st->cur_is_phrase ? "" : (starred ? "取消" : "收藏"),
         st->detail_phrase_cnt > 0 ? "词组" : "",
-        dict_ext_available() ? (dict_using_ext() ? "核心" : "外置") : "",
+        dict_ext_available() ? (dict_using_ext() ? "内置" : "扩展") : "",
         "返回"
     };
     draw_fkey_bar(fkeys, st->detail_phrase_cnt > 0 ? 3 : -1, ANT_PURPLE);

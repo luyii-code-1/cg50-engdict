@@ -4,7 +4,7 @@
 #include <stdint.h>
 
 extern const uint32_t g_phrase_count;
-extern const uint16_t g_phrase_offsets[];
+extern const uint32_t g_phrase_offsets[];
 extern const uint8_t  g_phrase_blob[];
 
 typedef struct {
